@@ -366,7 +366,7 @@ async def media_streamer(request):
             mime_type = guessed_mime_type
 
         # Determine the requested byte range.
-        range_header = request.headers.get("Range")
+        # The LMS-origin service worker also supports a query fallback because\n        # some cross-origin media fetch paths strip the Range request header.\n        range_header = request.headers.get("Range") or request.query.get("_stream_range")
         
         # If no Range header but start_seconds provided, calculate byte position
         # Note: This is approximate since we don't know exact bitrate
