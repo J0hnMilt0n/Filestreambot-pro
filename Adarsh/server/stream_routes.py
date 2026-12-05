@@ -277,6 +277,8 @@ async def media_streamer(request):
                 headers={"Retry-After": "15"}
             )
 
+        logger.info("Selected Telegram bot client %s for file %s", index, file_id)
+
         file_size = int(file_properties.file_size)
 
         if file_size <= 0:
