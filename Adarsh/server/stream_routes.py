@@ -184,6 +184,11 @@ async def media_streamer(request):
         
         # Clean up disconnected clients from work_loads to prevent stale entries
         connected_clients = {k: v for k, v in telethon_clients.items() if v.is_connected()}
+        # Retire cache-maintenance tasks for clients that are no longer active.
+        for stale_index in set(streamers) - set(connected_clients):
+            stale_streamer = streamers.pop(stale_index)
+            await stale_streamer.close()
+
         if len(connected_clients) != len(telethon_clients):
             disconnected = set(telethon_clients.keys()) - set(connected_clients.keys())
             logger.warning("Removing disconnected clients from work_loads: %s", disconnected)
@@ -304,7 +309,8 @@ async def media_streamer(request):
             + 1
         )
 
-        status = 206 if range_header else 200
+        is_partial = bool(range_header) or (start_seconds is not None and start > 0)
+        status = 206 if is_partial else 200
 
         headers = {
             "Content-Type": mime_type,
@@ -346,6 +352,7 @@ async def media_streamer(request):
         )
 
         bytes_sent = 0
+        stream_complete = False
 
         try:
             async for chunk in body:
@@ -366,12 +373,14 @@ async def media_streamer(request):
                 bytes_sent += len(chunk)
 
             if bytes_sent != content_length:
-                logger.warning(
+                logger.error(
                     "Incomplete stream for file %s: sent %s of %s bytes",
                     file_id,
                     bytes_sent,
                     content_length
                 )
+            else:
+                stream_complete = True
 
         except (ConnectionResetError, asyncio.CancelledError, ClientConnectionError):
             logger.info(
@@ -383,8 +392,13 @@ async def media_streamer(request):
         finally:
             await body.aclose()
 
-        await response.write_eof()
+        if not stream_complete:
+            response.force_close()
+            if request.transport and not request.transport.is_closing():
+                request.transport.close()
+            return response
 
+        await response.write_eof()
         return response
 
     except FIleNotFound:
@@ -637,10 +651,14 @@ async def health_check(request):
     minutes, seconds = divmod(remainder, 60)
     uptime_str = f"{hours}h {minutes}m {seconds}s"
     
+    connected_count = sum(
+        1 for key, client in multi_clients.items()
+        if isinstance(key, int) and client.is_connected()
+    )
     return web.json_response({
         "status": "healthy",
         "service": "filestreambot-pro",
-        "clients_connected": len(multi_clients),
+        "clients_connected": connected_count,
         "uptime": uptime_str,
         "uptime_seconds": uptime_seconds
     })
@@ -668,16 +686,20 @@ async def root_handler(request):
 
 
 async def readiness_check(request):
-    """Readiness check endpoint for container orchestration."""
-    if not multi_clients:
+    """Readiness requires at least one connected Telethon streaming client."""
+    connected_count = sum(
+        1 for key, client in multi_clients.items()
+        if isinstance(key, int) and client.is_connected()
+    )
+    if connected_count == 0:
         return web.json_response({
             "status": "not_ready",
-            "reason": "No Telegram clients connected"
+            "reason": "No connected Telegram streaming clients"
         }, status=503)
     return web.json_response({
         "status": "ready",
         "service": "filestreambot-pro",
-        "clients_connected": len(multi_clients)
+        "clients_connected": connected_count
     })
 
 
