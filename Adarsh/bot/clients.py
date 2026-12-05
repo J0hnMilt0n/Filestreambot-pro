@@ -8,59 +8,24 @@ import os
 from telethon import TelegramClient
 from telethon.sessions import MemorySession
 from telethon.errors import RpcCallFailError, AuthKeyUnregisteredError, FloodWaitError
-import TelethonFakeTLS
-
-# Monkey-patch TelethonFakeTLS to add missing wait_closed method
-# This ensures the patch is applied when the connection is actually used
-try:
-    from TelethonFakeTLS.FakeTLS.TLSInOut import FakeTLSStreamWriter
-    if not hasattr(FakeTLSStreamWriter, 'wait_closed'):
-        async def _wait_closed(self):
-            if hasattr(self.upstream, 'wait_closed'):
-                await self.upstream.wait_closed()
-        FakeTLSStreamWriter.wait_closed = _wait_closed
-        logging.getLogger(__name__).info("Patched FakeTLSStreamWriter with wait_closed method")
-except ImportError:
-    pass
-
 from Adarsh.vars import Var
 from Adarsh.utils.config_parser import TokenParser
 from Adarsh.bot import multi_clients, work_loads, StreamBot
 
 
-def create_client(session, use_proxy=True):
-    """Create Telegram client with optional proxy fallback."""
-    if use_proxy and Var.TELEGRAM_PROXY_HOST and Var.TELEGRAM_PROXY_SECRET:
-        logging.info("Creating client with MTProto proxy: %s:%s", Var.TELEGRAM_PROXY_HOST, Var.TELEGRAM_PROXY_PORT)
-        return TelegramClient(
-            session,
-            Var.API_ID,
-            Var.API_HASH,
-            connection=TelethonFakeTLS.ConnectionTcpMTProxyFakeTLS,
-            proxy=(
-                Var.TELEGRAM_PROXY_HOST,
-                Var.TELEGRAM_PROXY_PORT,
-                Var.TELEGRAM_PROXY_SECRET[2:]
-            ),
-            request_retries=2,
-            connection_retries=5,
-            retry_delay=5,
-            flood_sleep_threshold=Var.SLEEP_THRESHOLD,
-            receive_updates=False
-        )
-    else:
-        logging.info("Creating client with DIRECT connection (no proxy)")
-        return TelegramClient(
-            session,
-            Var.API_ID,
-            Var.API_HASH,
-            request_retries=2,
-            connection_retries=5,
-            retry_delay=5,
-            flood_sleep_threshold=Var.SLEEP_THRESHOLD,
-            receive_updates=False
-        )
-
+def create_client(session, use_proxy=False):
+    """Create a Telegram client using a direct connection (proxy disabled)."""
+    logging.info("Creating client with DIRECT connection (proxy disabled)")
+    return TelegramClient(
+        session,
+        Var.API_ID,
+        Var.API_HASH,
+        request_retries=2,
+        connection_retries=5,
+        retry_delay=5,
+        flood_sleep_threshold=Var.SLEEP_THRESHOLD,
+        receive_updates=False
+    )
 
 def is_telegram_internal_error(error):
     """Check if the error is a transient Telegram internal issue."""
@@ -127,20 +92,16 @@ async def initialize_clients():
     multi_clients.clear()
     work_loads.clear()
 
-    # Start main bot with proxy fallback
+    # Start main bot using a direct connection only
     global StreamBot
     import sys
     from Adarsh.bot import StreamBot as BotInstance
     
-    # Try with proxy first, then direct connection
+    # Proxy is disabled: use direct Telegram connections only.
     bot_started = False
-    for use_proxy in [True, False]:
-        if not use_proxy:
-            logging.warning("Proxy failed, falling back to DIRECT connection...")
-        
-        # Retry loop for each connection type (handles FloodWaitError, AuthKeyUnregisteredError)
-        max_retries_per_type = 3
-        for retry in range(max_retries_per_type):
+    use_proxy = False
+    max_retries_per_type = 3
+    for retry in range(max_retries_per_type):
             # Recreate StreamBot with appropriate connection
             StreamBot = create_client(MemorySession(), use_proxy=use_proxy)
             multi_clients[0] = StreamBot
@@ -194,7 +155,7 @@ async def initialize_clients():
             break
     
     if not bot_started:
-        raise Exception("Failed to start main bot with both proxy and direct connection")
+        raise Exception("Failed to start main bot using a direct connection")
     
     work_loads[0] = 0
 
@@ -213,14 +174,10 @@ async def initialize_clients():
         client = None
         client_started = False
 
-        # Try with proxy first, then direct connection
-        for use_proxy in [True, False]:
-            if not use_proxy:
-                logging.warning("Client %s: Proxy failed, falling back to DIRECT connection...", client_id)
-            
-            # Retry loop for each connection type
-            max_retries_per_type = 3
-            for retry in range(max_retries_per_type):
+        # Proxy is disabled: use a direct connection only.
+        use_proxy = False
+        max_retries_per_type = 3
+        for retry in range(max_retries_per_type):
                 try:
                     logging.info("Starting client %s (proxy=%s, attempt %s/%s)...", client_id, use_proxy, retry + 1, max_retries_per_type)
                     client = create_client(MemorySession(), use_proxy=use_proxy)
