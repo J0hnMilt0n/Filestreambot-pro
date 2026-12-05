@@ -582,6 +582,7 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
 
         # Now stream the actual content
         stream_finished = False
+        stream_gen = None
         try:
             stream_gen = yt_streamer.stream_video(
                 youtube_url,
@@ -640,6 +641,11 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             return response
 
         finally:
+            if stream_gen is not None:
+                try:
+                    await stream_gen.aclose()
+                except Exception:
+                    logger.debug("YouTube generator cleanup failed", exc_info=True)
             if stream_finished:
                 await response.write_eof()
             else:
