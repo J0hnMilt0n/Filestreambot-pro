@@ -117,12 +117,17 @@ def cleanup_session_files():
 async def initialize_clients():
     # Reinitialization can happen after one client disconnects. Stop every
     # previous client before replacing the shared registry.
-    for old_client in list(multi_clients.values()):
+    for old_id, old_client in list(multi_clients.items()):
         try:
-            if old_client.is_connected():
+            connected = (
+                old_client.is_connected()
+                if isinstance(old_id, int)
+                else bool(old_client.is_connected)
+            )
+            if connected:
                 await old_client.disconnect()
         except Exception:
-            logging.exception("Failed to disconnect an old Telegram client")
+            logging.exception("Failed to disconnect old client %s", old_id)
 
     try:
         from Adarsh.server.stream_routes import streamers
@@ -302,7 +307,7 @@ async def initialize_clients():
             bot_token=Var.BOT_TOKEN,
             workers=Var.WORKERS,
             sleep_threshold=Var.SLEEP_THRESHOLD,
-            no_updates=True  # We only need it for sending messages, not receiving
+            no_updates=False  # Plugins register message handlers and require updates
         )
         # Store in multi_clients for plugin access
         multi_clients["pyro"] = PyroBot
