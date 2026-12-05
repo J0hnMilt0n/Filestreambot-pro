@@ -421,6 +421,8 @@ async def media_streamer(request):
 
         bytes_sent = 0
         stream_complete = False
+        stream_started_at = time.monotonic()
+        first_byte_logged = False
 
         try:
             async for chunk in body:
@@ -437,6 +439,14 @@ async def media_streamer(request):
                     chunk = chunk[:remaining]
 
                 await response.write(chunk)
+
+                if not first_byte_logged:
+                    first_byte_logged = True
+                    logger.info(
+                        "Media first byte file=%s range=%s elapsed_ms=%s",
+                        file_id, range_header,
+                        int((time.monotonic() - stream_started_at) * 1000)
+                    )
 
                 bytes_sent += len(chunk)
 
@@ -476,6 +486,11 @@ async def media_streamer(request):
             return response
 
         await response.write_eof()
+        logger.info(
+            "Media stream complete file=%s range=%s bytes=%s elapsed_ms=%s",
+            file_id, range_header, bytes_sent,
+            int((time.monotonic() - stream_started_at) * 1000)
+        )
         return response
 
     except FIleNotFound:
