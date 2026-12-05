@@ -1,6 +1,8 @@
 
 import asyncio
 import logging
+import html
+from pathlib import Path
 import math
 import mimetypes
 import re
@@ -603,6 +605,83 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         )
 
 
+async def player_page(request):
+    """Serve a lightweight HTML5 player that enables per-viewer IndexedDB range caching."""
+    try:
+        file_id = int(request.match_info.get("id", ""))
+    except (TypeError, ValueError):
+        return web.Response(text="Invalid file ID", status=400)
+
+    file_name = unquote(request.match_info.get("file_name", "")).replace("+", " ")
+    safe_title = html.escape(file_name or f"Video {file_id}")
+    media_url = f"/watch/{file_id}/{quote(file_name or f'file_{file_id}')}"
+    if request.query_string:
+        media_url += "?" + request.query_string
+    safe_media_url = html.escape(media_url, quote=True)
+
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{safe_title}</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#10141d;color:#f5f7fb;font:16px system-ui,sans-serif}}
+main{{max-width:1100px;margin:28px auto;padding:16px}}h1{{font-size:18px;font-weight:600;overflow-wrap:anywhere}}
+video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10px}}
+#status{{color:#aab4c5;font-size:13px;margin-top:10px}}
+</style>
+</head>
+<body><main>
+<h1>{safe_title}</h1>
+<video id="video" controls playsinline preload="metadata"></video>
+<div id="status">Preparing playback and local range cache…</div>
+</main>
+<script>
+(() => {{
+  const video = document.getElementById("video");
+  const status = document.getElementById("status");
+  const source = "{safe_media_url}";
+  const start = () => {{
+    video.src = source;
+    status.textContent = "Playback ready. Downloaded ranges may be reused from this browser on your next visit.";
+  }};
+  if (!("serviceWorker" in navigator) || !("indexedDB" in window)) {{
+    status.textContent = "Browser caching is unavailable; streaming directly.";
+    start();
+    return;
+  }}
+  navigator.serviceWorker.register("/sw.js", {{scope:"/"}})
+    .then(() => navigator.serviceWorker.ready)
+    .then(() => {{
+      if (navigator.serviceWorker.controller) start();
+      else navigator.serviceWorker.addEventListener("controllerchange", start, {{once:true}});
+    }})
+    .catch(error => {{
+      console.warn("Range cache registration failed", error);
+      status.textContent = "Streaming directly; local cache could not be enabled.";
+      start();
+    }});
+}})();
+</script>
+</body></html>"""
+    return web.Response(text=page, content_type="text/html")
+
+
+async def stream_cache_service_worker(request):
+    """Serve the root-scoped service worker used by the player page."""
+    worker_path = Path(__file__).resolve().parent.parent / "template" / "stream-cache-sw.js"
+    return web.FileResponse(
+        worker_path,
+        headers={
+            "Content-Type": "application/javascript; charset=utf-8",
+            "Service-Worker-Allowed": "/",
+            "Cache-Control": "no-cache"
+        }
+    )
+
+
 async def health_check(request):
     """Health check endpoint for container orchestration."""
     uptime_seconds = int(time.time() - APP_START_TIME)
@@ -670,6 +749,8 @@ async def options_handler(request):
 routes = [
     web.get("/", root_handler),
     web.get("/health", health_check),
+    web.get("/sw.js", stream_cache_service_worker),
+    web.get("/player/{id}/{file_name}", player_page),
     web.get("/ready", readiness_check),
     web.get("/watch/{id}/{file_name}", media_streamer),
     web.get("/dl/{id}/{file_name}", media_streamer),
