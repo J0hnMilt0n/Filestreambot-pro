@@ -541,6 +541,7 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         await response.prepare(request)
 
         # Now stream the actual content
+        stream_finished = False
         try:
             stream_gen = yt_streamer.stream_video(
                 youtube_url,
@@ -582,6 +583,7 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
                     request.transport.close()
                 return response
 
+            stream_finished = True
             logger.info("YouTube stream complete for %s: %s bytes sent", video_id, bytes_sent)
 
         except (ConnectionResetError, asyncio.CancelledError):
@@ -598,8 +600,12 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             return response
 
         finally:
-            if not response.force_close:
+            if stream_finished:
                 await response.write_eof()
+            else:
+                response.force_close()
+                if request.transport and not request.transport.is_closing():
+                    request.transport.close()
 
         return response
 
