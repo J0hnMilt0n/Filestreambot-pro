@@ -890,8 +890,8 @@ class YouTubeStreamer:
             try:
                 chunk = await asyncio.wait_for(content.read(chunk_size), timeout=timeout)
             except asyncio.TimeoutError:
-                logger.warning("Chunk read timeout, stopping stream")
-                break
+                logger.warning("Chunk read timeout; aborting incomplete stream")
+                raise
             if not chunk:
                 break
             yield chunk
