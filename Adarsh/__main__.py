@@ -318,7 +318,12 @@ async def start_services():
         for client_id, client in list(multi_clients.items()):
 
             try:
-                if client.is_connected():
+                connected = (
+                    client.is_connected()
+                    if isinstance(client_id, int)
+                    else bool(client.is_connected)
+                )
+                if connected:
                     await client.disconnect()
 
                 logging.info(
