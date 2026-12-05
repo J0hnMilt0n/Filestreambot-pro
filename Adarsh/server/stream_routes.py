@@ -700,10 +700,14 @@ video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10
   navigator.serviceWorker?.addEventListener("message", event => {{
     const data = event.data || {{}};
     if (data.url !== sourceUrl) return;
+    const cachedMb = (data.cachedBytes / (1024 * 1024)).toFixed(1);
+    const totalMb = (data.total / (1024 * 1024)).toFixed(1);
     if (data.type === "CACHE_PROGRESS") {{
-      status.textContent = "Saving the complete video locally: " + data.percent + "%";
+      status.textContent = "Caching video on this device: " + cachedMb + " / " + totalMb + " MB (" + data.percent + "%)";
     }} else if (data.type === "CACHE_COMPLETE") {{
-      status.textContent = "Video cached on this device. Future playback and seeking can use local storage.";
+      status.textContent = "Complete video cached on this device: " + totalMb + " MB. Playback and seeking can now use local storage.";
+    }} else if (data.type === "CACHE_PAUSED") {{
+      status.textContent = "Cache paused at " + cachedMb + " / " + totalMb + " MB. Keep this page open; playback or another seek will resume caching.";
     }}
   }});
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {{}});
