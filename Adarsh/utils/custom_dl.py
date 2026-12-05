@@ -124,6 +124,7 @@ class ByteStreamer:
                         file_size=file_id.file_size
                     )
 
+                    part_count_before = current_part
                     async for raw_chunk in stream:
                         if not raw_chunk:
                             break
@@ -131,6 +132,7 @@ class ByteStreamer:
                         chunk = bytes(raw_chunk)
                         part_index = current_part
                         current_part += 1
+                        retries = 5
 
                         if part_index == 0:
                             chunk = chunk[first_part_cut:]
@@ -155,6 +157,13 @@ class ByteStreamer:
                         current_part,
                         part_count
                     )
+                    if current_part == part_count_before:
+                        retries -= 1
+                        if retries <= 0:
+                            raise asyncio.TimeoutError(
+                                "Telegram returned no chunks for the requested range"
+                            )
+                        await asyncio.sleep(min(2 ** (5 - retries), 15))
 
                 except asyncio.CancelledError:
                     raise
