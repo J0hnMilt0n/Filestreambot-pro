@@ -281,21 +281,70 @@ async function handleRequest(request, trackCachePromise) {
   const range = request.headers.get("Range");
   const url = request.url;
 
-  if (!range || !/^bytes=\d+-\d*$/.test(range)) {
-    const response = await fetch(request);
-    if (response.status === 200) {
-      const total = Number(response.headers.get("Content-Length"));
-      if (Number.isFinite(total) && total > 0 && total <= MAX_CACHE_BYTES) {
-        const contentType = response.headers.get("Content-Type") || "application/octet-stream";
-        const cachePromise = response.clone().arrayBuffer().then(buffer =>
-          saveRange(url, 0, total - 1, total, contentType, new Uint8Array(buffer))
-        ).then(() => notify(url, "CACHE_COMPLETE", total, total))
-          .catch(error => console.warn("Full response cache write failed", error));
-        trackCachePromise(cachePromise);
+  // A media element may begin with an un-ranged GET. Never pass that through
+  // to /watch/: the origin correctly treats it as a full-file 200 response,
+  // which caused every player reload to download the entire Telegram file.
+  // Convert the initial request into a bounded first window instead.
+  if (!range) {
+    const firstEnd = PREFETCH_RANGE_BYTES - 1;
+    const records = await getRanges(url).catch(() => []);
+    const hit = cachedResponse(records, 0, firstEnd);
+    if (hit) {
+      const contentRange = hit.headers.get("Content-Range");
+      const parsed = contentRange && contentRange.match(/^bytes 0-(\d+)\/(\d+|\*)$/);
+      const total = parsed && parsed[2] !== "*" ? Number(parsed[2]) : null;
+      if (total && total <= MAX_CACHE_BYTES) {
+        const contentType = hit.headers.get("Content-Type") || "application/octet-stream";
+        trackCachePromise(prefetchWholeFile(url, total, contentType, firstEnd + 1));
       }
+      return hit;
     }
+
+    const headers = new Headers(request.headers);
+    headers.set("Range", "bytes=0-" + firstEnd);
+    const rangedRequest = new Request(request, { headers });
+    const response = await fetch(rangedRequest);
+    if (response.status !== 206) {
+      return new Response("The video server did not return a partial response.", {
+        status: 502,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
+      });
+    }
+
+    const contentRange = response.headers.get("Content-Range");
+    const parsed = contentRange && contentRange.match(/^bytes 0-(\d+)\/(\d+|\*)$/);
+    if (!parsed || parsed[2] === "*") {
+      return new Response("The video server returned invalid range metadata.", {
+        status: 502,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
+      });
+    }
+
+    const actualEnd = Number(parsed[1]);
+    const total = Number(parsed[2]);
+    if (!Number.isFinite(total) || total <= 0 || actualEnd < 0 ||
+        actualEnd >= total || actualEnd > firstEnd) {
+      return new Response("The video server returned an invalid initial range.", {
+        status: 502,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }
+      });
+    }
+
+    const contentType = response.headers.get("Content-Type") || "application/octet-stream";
+    const cachePromise = response.clone().arrayBuffer().then(async buffer => {
+      if (buffer.byteLength !== actualEnd + 1) {
+        throw new Error("Initial video segment length did not match Content-Range");
+      }
+      await saveRange(url, 0, actualEnd, total, contentType, new Uint8Array(buffer));
+      if (total <= MAX_CACHE_BYTES) {
+        await prefetchWholeFile(url, total, contentType, actualEnd + 1);
+      }
+    }).catch(error => console.warn("Initial video segment cache/prefetch failed", error));
+    trackCachePromise(cachePromise);
     return response;
   }
+
+  if (!/^bytes=\d+-\d*$/.test(range)) return fetch(request);
 
   const match = range.match(/^bytes=(\d+)-(\d*)$/);
   const start = Number(match[1]);
