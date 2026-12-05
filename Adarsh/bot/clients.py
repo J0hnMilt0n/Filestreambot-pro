@@ -1,261 +1,163 @@
-
 # (c) adarsh-goel
 
 import asyncio
 import logging
-import os
+import sys
 
 from telethon import TelegramClient
 from telethon.sessions import MemorySession
 from telethon.errors import RpcCallFailError, AuthKeyUnregisteredError, FloodWaitError
+
 from Adarsh.vars import Var
 from Adarsh.utils.config_parser import TokenParser
 from Adarsh.bot import multi_clients, work_loads, StreamBot
 
+logger = logging.getLogger(__name__)
+
 
 def create_client(session, use_proxy=False):
     """Create a Telegram client using a direct connection (proxy disabled)."""
-    logging.info("Creating client with DIRECT connection (proxy disabled)")
+    logger.info("Creating client with DIRECT connection (proxy disabled)")
     return TelegramClient(
-        session,
-        Var.API_ID,
-        Var.API_HASH,
-        request_retries=2,
-        connection_retries=5,
-        retry_delay=5,
-        flood_sleep_threshold=Var.SLEEP_THRESHOLD,
-        receive_updates=False
+        session, Var.API_ID, Var.API_HASH,
+        request_retries=2, connection_retries=5, retry_delay=5,
+        flood_sleep_threshold=Var.SLEEP_THRESHOLD, receive_updates=False
     )
 
+
 def is_telegram_internal_error(error):
-    """Check if the error is a transient Telegram internal issue."""
-    error_msg = str(error).lower()
-    # Check for Telegram internal issues in any exception message
-    if "telegram is having internal issues" in error_msg:
-        return True
-    # Also check for RpcCallFailError specifically
-    if isinstance(error, RpcCallFailError):
-        return "telegram is having internal issues" in error_msg
-    # Check common Telegram error patterns
-    if any(keyword in error_msg for keyword in [
-        "internal issues",
-        "try again later",
-        "rpc call fail",
-    ]):
-        return True
-    return False
+    message = str(error).lower()
+    return isinstance(error, RpcCallFailError) or any(
+        marker in message for marker in (
+            "telegram is having internal issues", "try again later",
+            "rpc call fail", "internal issues"
+        )
+    )
 
 
 def is_auth_key_error(error):
-    """Check if the error is an AuthKeyUnregisteredError (session expired)."""
-    error_msg = str(error).lower()
-    if isinstance(error, AuthKeyUnregisteredError):
-        return True
-    if "authkeyunregistered" in error_msg or "key is not registered" in error_msg:
-        return True
-    return False
+    message = str(error).lower()
+    return isinstance(error, AuthKeyUnregisteredError) or (
+        "authkeyunregistered" in message or "key is not registered" in message
+    )
 
 
 def is_flood_wait_error(error):
-    """Check if the error is a FloodWaitError and return wait time in seconds."""
     if isinstance(error, FloodWaitError):
-        return error.seconds
-    error_msg = str(error).lower()
-    if "floodwait" in error_msg or "a wait of" in error_msg:
-        # Try to extract wait time from message like "A wait of 2979 seconds is required"
-        import re
-        match = re.search(r'wait of (\d+) seconds?', error_msg)
-        if match:
-            return int(match.group(1))
+        return int(error.seconds)
+    import re
+    match = re.search(r"wait of (\d+) seconds?", str(error).lower())
+    return int(match.group(1)) if match else None
+
+
+async def _disconnect_quietly(client):
+    if client is not None:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def _start_bot_token(token, label, max_attempts=2):
+    """Start one bot-token client without blocking the rest of the client pool."""
+    for attempt in range(1, max_attempts + 1):
+        client = create_client(MemorySession())
+        try:
+            logger.info("Starting %s (attempt %s/%s)", label, attempt, max_attempts)
+            await client.start(bot_token=token)
+            me = await client.get_me()
+            logger.info("%s connected as @%s", label, getattr(me, "username", None))
+            return client
+        except Exception as error:
+            wait_seconds = is_flood_wait_error(error)
+            if wait_seconds:
+                logger.warning(
+                    "%s is FloodWait-limited for %ss; skipping it and continuing "
+                    "with other bot clients", label, wait_seconds
+                )
+                await _disconnect_quietly(client)
+                return None
+
+            logger.warning("%s failed on attempt %s/%s: %s",
+                           label, attempt, max_attempts, error)
+            await _disconnect_quietly(client)
+            if attempt < max_attempts:
+                await asyncio.sleep(3 if is_telegram_internal_error(error) else 2)
     return None
 
 
-def cleanup_session_files():
-    """Delete any existing session files to force re-authentication."""
-    session_files = [
-        "bot.session",
-        "bot.session-journal",
-        "/tmp/bot.session",
-        "/tmp/bot.session-journal",
-    ]
-    for sf in session_files:
-        try:
-            if os.path.exists(sf):
-                os.unlink(sf)
-                logging.info("Deleted expired session file: %s", sf)
-        except Exception as e:
-            logging.warning("Failed to delete session file %s: %s", sf, e)
-
-
 async def initialize_clients():
-
-    multi_clients.clear()
-    work_loads.clear()
-
-    # Start main bot using a direct connection only
+    """Initialize each configured bot independently; a primary FloodWait is non-fatal."""
     global StreamBot
-    import sys
-    from Adarsh.bot import StreamBot as BotInstance
-    
-    # Proxy is disabled: use direct Telegram connections only.
-    bot_started = False
-    for use_proxy in [False]:
-        max_retries_per_type = 3
-        for retry in range(max_retries_per_type):
-                # Recreate StreamBot with appropriate connection
-                StreamBot = create_client(MemorySession(), use_proxy=use_proxy)
-                multi_clients[0] = StreamBot
-                # Update module-level reference so all imports see the new client
-                sys.modules['Adarsh.bot'].StreamBot = StreamBot
-                
-                try:
-                    logging.info("Starting main bot (proxy=%s, attempt %s/%s)...", use_proxy, retry + 1, max_retries_per_type)
-                    await StreamBot.start(bot_token=Var.BOT_TOKEN)
-                    logging.info("Main bot started successfully with %s", "proxy" if use_proxy else "direct connection")
-                    bot_started = True
-                    break
-                except Exception as e:
-                    logging.warning("Main bot startup failed (proxy=%s, attempt %s/%s): %s", use_proxy, retry + 1, max_retries_per_type, e)
-                    
-                    # Handle AuthKeyUnregisteredError - delete session and retry
-                    if is_auth_key_error(e):
-                        logging.warning("AuthKeyUnregisteredError detected, cleaning up session files...")
-                        cleanup_session_files()
-                        # Force reconnection by creating new client
-                        try:
-                            await StreamBot.disconnect()
-                        except Exception:
-                            pass
-                        # Retry same proxy setting (loop continues)
-                        continue
-                    
-                    # Handle FloodWaitError - wait for required time
-                    wait_time = is_flood_wait_error(e)
-                    if wait_time:
-                        logging.warning("FloodWaitError: waiting %ss before retry...", wait_time)
-                        try:
-                            await StreamBot.disconnect()
-                        except Exception:
-                            pass
-                        await asyncio.sleep(wait_time)
-                        # Retry same proxy setting (loop continues)
-                        continue
-                    
-                    try:
-                        await StreamBot.disconnect()
-                    except Exception:
-                        pass
-                    
-                    # If last retry for this proxy type, break to try next proxy type
-                    if retry == max_retries_per_type - 1:
-                        break
-                    # Otherwise continue to next retry
-            
-        if bot_started:
-            break
-    
-    if not bot_started:
-        raise Exception("Failed to start main bot using a direct connection")
-    
-    work_loads[0] = 0
 
-    # Additional bot clients
+    # Keep healthy clients when the session monitor invokes this again.
+    for client_id, client in list(multi_clients.items()):
+        if not isinstance(client_id, int):
+            continue
+        try:
+            connected = client.is_connected()
+        except Exception:
+            connected = False
+        if not connected:
+            multi_clients.pop(client_id, None)
+            work_loads.pop(client_id, None)
+
+    primary = multi_clients.get(0)
+    if primary is None or not primary.is_connected():
+        primary = await _start_bot_token(Var.BOT_TOKEN, "Primary bot")
+        if primary is not None:
+            StreamBot = primary
+            multi_clients[0] = primary
+            work_loads[0] = work_loads.get(0, 0)
+            sys.modules["Adarsh.bot"].StreamBot = primary
+        else:
+            multi_clients.pop(0, None)
+            work_loads.pop(0, None)
+            logger.warning(
+                "Primary bot unavailable; attempting MULTI_TOKEN clients for streaming"
+            )
+    else:
+        StreamBot = primary
+        sys.modules["Adarsh.bot"].StreamBot = primary
+
+    # Crucially, this loop runs even if the primary token failed or is FloodWait-limited.
     all_tokens = TokenParser().parse_from_env()
-
-    if not all_tokens:
-        Var.MULTI_CLIENT = False
-        logging.info("No additional clients found")
-        return
-
-    started = 0
-
     for client_id, token in all_tokens.items():
+        existing = multi_clients.get(client_id)
+        if existing is not None and existing.is_connected():
+            continue
+        client = await _start_bot_token(token, "Additional bot client %s" % client_id)
+        if client is None:
+            continue
+        multi_clients[client_id] = client
+        work_loads[client_id] = work_loads.get(client_id, 0)
 
-        client = None
-        client_started = False
-
-        # Proxy is disabled: use a direct connection only.
-        for use_proxy in [False]:
-            max_retries_per_type = 3
-            for retry in range(max_retries_per_type):
-                try:
-                    logging.info("Starting client %s (proxy=%s, attempt %s/%s)...", client_id, use_proxy, retry + 1, max_retries_per_type)
-                    client = create_client(MemorySession(), use_proxy=use_proxy)
-                    await client.start(bot_token=token)
-                    multi_clients[client_id] = client
-                    work_loads[client_id] = 0
-                    started += 1
-                    logging.info("Client %s started successfully with %s", client_id, "proxy" if use_proxy else "direct connection")
-                    client = None
-                    client_started = True
-                    break
-                except Exception as e:
-                    logging.warning("Client %s failed (proxy=%s, attempt %s/%s): %s", client_id, use_proxy, retry + 1, max_retries_per_type, e)
-                    
-                    # Handle AuthKeyUnregisteredError for additional clients
-                    if is_auth_key_error(e):
-                        logging.warning("Client %s: AuthKeyUnregisteredError detected, cleaning up session files...", client_id)
-                        cleanup_session_files()
-                        # Retry same proxy setting
-                        if client is not None:
-                            try:
-                                await client.disconnect()
-                            except Exception:
-                                pass
-                        continue
-                    
-                    # Handle FloodWaitError for additional clients
-                    wait_time = is_flood_wait_error(e)
-                    if wait_time:
-                        logging.warning("Client %s: FloodWaitError: waiting %ss before retry...", client_id, wait_time)
-                        if client is not None:
-                            try:
-                                await client.disconnect()
-                            except Exception:
-                                pass
-                        await asyncio.sleep(wait_time)
-                        # Retry same proxy setting
-                        client = create_client(MemorySession(), use_proxy=use_proxy)
-                        continue
-                    
-                    if client is not None:
-                        try:
-                            await client.disconnect()
-                        except Exception:
-                            pass
-                    
-                    # If last retry for this proxy type, break to try next proxy type
-                    if retry == max_retries_per_type - 1:
-                        break
-            
-            if client_started:
-                break
-
-        await asyncio.sleep(3)
-
-    Var.MULTI_CLIENT = started > 0
-
-    logging.info(
-        "Multi-client mode: %s",
-        "enabled" if started else "disabled"
+    connected_ids = [
+        client_id for client_id, client in multi_clients.items()
+        if isinstance(client_id, int) and client.is_connected()
+    ]
+    Var.MULTI_CLIENT = len(connected_ids) > 1
+    logger.info(
+        "Telegram streaming pool ready: connected clients=%s; primary_available=%s",
+        connected_ids, bool(primary and primary.is_connected())
     )
+    if not connected_ids:
+        logger.error(
+            "No Telethon streaming clients are connected. HTTP remains available; "
+            "Telegram media requests will return 503 until a client connects."
+        )
 
-    # Create Pyrogram client for bot commands (plugins)
-    # This runs alongside Telethon for streaming
+    # Pyrogram remains an auxiliary command/sending client, not a stream transport.
     try:
         from pyrogram import Client as PyrogramClient
-        PyroBot = PyrogramClient(
-            "pyro_bot",
-            api_id=Var.API_ID,
-            api_hash=Var.API_HASH,
-            bot_token=Var.BOT_TOKEN,
-            workers=Var.WORKERS,
-            sleep_threshold=Var.SLEEP_THRESHOLD,
-            no_updates=True  # We only need it for sending messages, not receiving
-        )
-        # Store in multi_clients for plugin access
-        multi_clients["pyro"] = PyroBot
-        logging.info("Pyrogram client created for bot commands")
-    except Exception as e:
-        logging.warning("Failed to create Pyrogram client: %s", e)
-        PyroBot = None
+        if multi_clients.get("pyro") is None:
+            multi_clients["pyro"] = PyrogramClient(
+                "pyro_bot", api_id=Var.API_ID, api_hash=Var.API_HASH,
+                bot_token=Var.BOT_TOKEN, workers=Var.WORKERS,
+                sleep_threshold=Var.SLEEP_THRESHOLD, no_updates=True
+            )
+            logger.info("Pyrogram auxiliary client created")
+    except Exception:
+        logger.warning("Failed to create Pyrogram auxiliary client", exc_info=True)
+
+    return bool(connected_ids)
