@@ -4,6 +4,8 @@ const DB_VERSION = 1;
 const STORE = "ranges";
 const MAX_CACHE_BYTES = 512 * 1024 * 1024;
 const PREFETCH_RANGE_BYTES = 4 * 1024 * 1024;
+const PREFETCH_CONCURRENCY = 3;
+const inflightSegments = new Map();
 const MAX_SEGMENT_ATTEMPTS = 4;
 const prefetches = new Map();
 
@@ -167,65 +169,92 @@ function delay(ms) {
 }
 
 async function fetchAndSaveGap(url, gap, total, contentType) {
-  let lastError;
-  for (let attempt = 1; attempt <= MAX_SEGMENT_ATTEMPTS; attempt += 1) {
-    try {
-      const response = await fetch(url, {
-        headers: { Range: "bytes=" + gap.start + "-" + gap.end },
-        credentials: "same-origin",
-        cache: "no-store"
-      });
-      if (response.status !== 206) {
-        throw new Error("Expected HTTP 206, received " + response.status);
+  const key = url + "|" + gap.start + "|" + gap.end;
+  if (inflightSegments.has(key)) return inflightSegments.get(key);
+
+  const task = (async () => {
+    let lastError;
+    for (let attempt = 1; attempt <= MAX_SEGMENT_ATTEMPTS; attempt += 1) {
+      try {
+        const response = await fetch(url, {
+          headers: { Range: "bytes=" + gap.start + "-" + gap.end },
+          credentials: "same-origin",
+          cache: "no-store"
+        });
+        if (response.status !== 206) {
+          throw new Error("Expected HTTP 206, received " + response.status);
+        }
+        const header = response.headers.get("Content-Range");
+        const parsed = header && header.match(/^bytes (\\d+)-(\\d+)\\/(\\d+|\\*)$/);
+        if (!parsed) throw new Error("Missing or invalid Content-Range");
+        const actualStart = Number(parsed[1]);
+        const actualEnd = Number(parsed[2]);
+        const actualTotal = parsed[3] === "*" ? total : Number(parsed[3]);
+        if (actualStart !== gap.start || actualEnd !== gap.end || actualTotal !== total) {
+          throw new Error("Range response did not match the requested segment");
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes.byteLength !== gap.end - gap.start + 1) {
+          throw new Error("Segment length did not match Content-Range");
+        }
+        await saveRange(url, gap.start, gap.end, total,
+          response.headers.get("Content-Type") || contentType, bytes);
+        return;
+      } catch (error) {
+        lastError = error;
+        console.warn("Video cache segment attempt " + attempt + " failed", error);
+        if (attempt < MAX_SEGMENT_ATTEMPTS) await delay(750 * (2 ** (attempt - 1)));
       }
-      const header = response.headers.get("Content-Range");
-      const parsed = header && header.match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/);
-      if (!parsed) throw new Error("Missing or invalid Content-Range");
-      const actualStart = Number(parsed[1]);
-      const actualEnd = Number(parsed[2]);
-      const actualTotal = parsed[3] === "*" ? total : Number(parsed[3]);
-      if (actualStart !== gap.start || actualEnd !== gap.end || actualTotal !== total) {
-        throw new Error("Range response did not match the requested segment");
-      }
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength !== gap.end - gap.start + 1) {
-        throw new Error("Segment length did not match Content-Range");
-      }
-      await saveRange(url, gap.start, gap.end, total,
-        response.headers.get("Content-Type") || contentType, bytes);
-      return;
-    } catch (error) {
-      lastError = error;
-      console.warn("Video cache segment attempt " + attempt + " failed", error);
-      if (attempt < MAX_SEGMENT_ATTEMPTS) await delay(750 * (2 ** (attempt - 1)));
     }
+    throw lastError || new Error("Unable to cache video segment");
+  })();
+
+  inflightSegments.set(key, task);
+  try {
+    return await task;
+  } finally {
+    inflightSegments.delete(key);
   }
-  throw lastError || new Error("Unable to cache video segment");
 }
 
+async function prefetchWindow(url, windowStart, total, contentType) {
+  const windowEnd = Math.min(total - 1, windowStart + PREFETCH_RANGE_BYTES - 1);
+  let records = await getRanges(url);
+  const gaps = missingRanges(records, windowStart, windowEnd);
+
+  for (let index = 0; index < gaps.length; index += PREFETCH_CONCURRENCY) {
+    const batch = gaps.slice(index, index + PREFETCH_CONCURRENCY);
+    await Promise.all(batch.map(gap => fetchAndSaveGap(url, gap, total, contentType)));
+    records = await getRanges(url);
+    await notify(url, "CACHE_PROGRESS", uniqueCachedBytes(records, total), total);
+  }
+}
 async function prefetchWholeFile(url, total, contentType, priorityByte = 0) {
   if (!Number.isFinite(total) || total <= 0 || total > MAX_CACHE_BYTES) return;
-  if (prefetches.has(url)) return prefetches.get(url);
+
+  const priorityWindow = Math.min(
+    Math.floor(Math.max(0, priorityByte) / PREFETCH_RANGE_BYTES) * PREFETCH_RANGE_BYTES,
+    Math.max(0, Math.floor((total - 1) / PREFETCH_RANGE_BYTES) * PREFETCH_RANGE_BYTES)
+  );
+
+  const existing = prefetches.get(url);
+  if (existing) {
+    // A seek during background caching must not wait for the sequential
+    // prefetch cursor to reach that part of the file. Fill the seek's window
+    // immediately; inflightSegments prevents duplicate identical requests.
+    const priorityTask = prefetchWindow(url, priorityWindow, total, contentType)
+      .catch(error => console.warn("Priority seek cache failed", error));
+    return Promise.all([existing, priorityTask]);
+  }
 
   const task = (async () => {
     try {
-      const firstWindow = Math.min(
-        Math.floor(Math.max(0, priorityByte) / PREFETCH_RANGE_BYTES) * PREFETCH_RANGE_BYTES,
-        Math.max(0, Math.floor((total - 1) / PREFETCH_RANGE_BYTES) * PREFETCH_RANGE_BYTES)
-      );
       const starts = [];
-      for (let start = firstWindow; start < total; start += PREFETCH_RANGE_BYTES) starts.push(start);
-      for (let start = 0; start < firstWindow; start += PREFETCH_RANGE_BYTES) starts.push(start);
+      for (let start = priorityWindow; start < total; start += PREFETCH_RANGE_BYTES) starts.push(start);
+      for (let start = 0; start < priorityWindow; start += PREFETCH_RANGE_BYTES) starts.push(start);
 
       for (const windowStart of starts) {
-        const windowEnd = Math.min(total - 1, windowStart + PREFETCH_RANGE_BYTES - 1);
-        let records = await getRanges(url);
-        const gaps = missingRanges(records, windowStart, windowEnd);
-        for (const gap of gaps) {
-          await fetchAndSaveGap(url, gap, total, contentType);
-          records = await getRanges(url);
-          await notify(url, "CACHE_PROGRESS", uniqueCachedBytes(records, total), total);
-        }
+        await prefetchWindow(url, windowStart, total, contentType);
       }
 
       const records = await getRanges(url);
@@ -248,7 +277,6 @@ async function prefetchWholeFile(url, total, contentType, priorityByte = 0) {
   prefetches.set(url, task);
   return task;
 }
-
 async function handleRequest(request, trackCachePromise) {
   const range = request.headers.get("Range");
   const url = request.url;
