@@ -1,5 +1,5 @@
 from Adarsh.vars import Var
-from Adarsh.bot import StreamBot
+import Adarsh.bot as bot_module
 from Adarsh.utils.human_readable import humanbytes
 from Adarsh.utils.file_properties import get_file_ids
 from Adarsh.server.exceptions import InvalidHash
@@ -10,7 +10,12 @@ import aiohttp
 
 
 async def render_page(id, secure_hash):
-    file_data=await get_file_ids(StreamBot, int(Var.BIN_CHANNEL), int(id))
+    # Resolve the current client at call time; client initialization/reconnect
+    # replaces bot_module.StreamBot.
+    client = bot_module.StreamBot
+    if not client.is_connected():
+        raise RuntimeError("Telegram client is not connected")
+    file_data = await get_file_ids(client, int(Var.BIN_CHANNEL), int(id))
     if file_data.unique_id[:6] != secure_hash:
         logging.debug(f'link hash: {secure_hash} - {file_data.unique_id[:6]}')
         logging.debug(f"Invalid hash for message with - ID {id}")
