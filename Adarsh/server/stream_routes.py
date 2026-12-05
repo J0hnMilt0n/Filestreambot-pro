@@ -21,8 +21,9 @@ from Adarsh.utils.youtube_dl import YouTubeStreamer, get_youtube_streamer
 
 logger = logging.getLogger(__name__)
 
-CHUNK_SIZE = 256 * 1024
-MAX_RANGE_BYTES = 1024 * 1024
+# Larger Telegram reads and HTTP windows reduce per-range DC setup overhead.
+CHUNK_SIZE = 512 * 1024
+MAX_RANGE_BYTES = 4 * 1024 * 1024
 
 # Track application start time for uptime
 import time
@@ -30,6 +31,7 @@ APP_START_TIME = time.time()
 
 # One streamer instance per Telegram client.
 streamers = {}
+client_selection_cursor = 0
 
 
 def get_streamer(index):
@@ -198,11 +200,21 @@ async def media_streamer(request):
                 headers={"Retry-After": "30"}
             )
 
-        # Try clients in workload order. A single bot may be unauthorized for
-        # the BIN_CHANNEL or temporarily unhealthy while another bot can serve it.
+        # Least-loaded selection with round-robin tie breaking. Without the
+        # tie breaker, equal-load requests always selected client 1, leaving
+        # the other connected bots idle during bursts of browser range requests.
+        global client_selection_cursor
+        client_ids = sorted(connected_clients.keys())
+        rotation_start = client_selection_cursor % len(client_ids)
+        client_selection_cursor += 1
+        rotated_ids = client_ids[rotation_start:] + client_ids[:rotation_start]
+        rotation_rank = {client_id: rank for rank, client_id in enumerate(rotated_ids)}
         candidates = sorted(
-            connected_clients.keys(),
-            key=lambda client_index: work_loads.get(client_index, 0)
+            client_ids,
+            key=lambda client_index: (
+                work_loads.get(client_index, 0),
+                rotation_rank[client_index]
+            )
         )
         last_client_error = None
         streamer = None
@@ -682,9 +694,20 @@ video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10
   const video = document.getElementById("video");
   const status = document.getElementById("status");
   const source = "{safe_media_url}";
+  const sourceUrl = new URL(source, location.href).href;
+  navigator.serviceWorker?.addEventListener("message", event => {{
+    const data = event.data || {{}};
+    if (data.url !== sourceUrl) return;
+    if (data.type === "CACHE_PROGRESS") {{
+      status.textContent = "Saving the complete video locally: " + data.percent + "%";
+    }} else if (data.type === "CACHE_COMPLETE") {{
+      status.textContent = "Video cached on this device. Future playback and seeking can use local storage.";
+    }}
+  }});
+  if (navigator.storage?.persist) navigator.storage.persist().catch(() => {{}});
   const start = () => {{
     video.src = source;
-    status.textContent = "Playback ready. Downloaded ranges may be reused from this browser on your next visit.";
+    status.textContent = "Playback started. The complete video will be cached locally in the background.";
   }};
   if (!("serviceWorker" in navigator) || !("indexedDB" in window)) {{
     status.textContent = "Browser caching is unavailable; streaming directly.";
