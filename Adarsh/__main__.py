@@ -116,7 +116,7 @@ async def monitor_bot_sessions():
                 idx for idx, client in multi_clients.items()
                 if isinstance(idx, int)
             ]
-            if len(active) != len(configured):
+            if not active or len(active) != len(configured):
                 logger.warning(
                     "Telegram client pool changed: connected=%s configured=%s; "
                     "attempting to restore only missing clients",
@@ -249,8 +249,8 @@ async def start_services():
                     print(f"Bot        =>> {bot_info.first_name}")
                     print(f"Owner      =>> {Var.OWNER_USERNAME}")
                     print(
-                        "Streaming clients =>> %s",
-                        ", ".join(str(idx) for idx in sorted(active_clients))
+                        "Streaming clients =>> "
+                        + ", ".join(str(idx) for idx in sorted(active_clients))
                     )
                     print("------------------------------------------------------------------")
 
