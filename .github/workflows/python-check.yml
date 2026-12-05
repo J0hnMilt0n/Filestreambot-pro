@@ -1,4 +1,4 @@
-name: Python syntax check
+name: Python and service-worker syntax check
 
 on:
   push:
@@ -16,6 +16,8 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - name: Compile Python sources
         run: python -m compileall -q Adarsh generate_telethon_sessions.py
+      - name: Check service worker JavaScript
+        run: node --check Adarsh/template/stream-cache-sw.js
