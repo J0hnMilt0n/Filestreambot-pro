@@ -731,7 +731,10 @@ async def health_check(request):
     return web.json_response({
         "status": "healthy",
         "service": "filestreambot-pro",
-        "clients_connected": len(multi_clients),
+        "clients_connected": sum(
+            1 for client_id, client in multi_clients.items()
+            if isinstance(client_id, int) and client.is_connected()
+        ),
         "uptime": uptime_str,
         "uptime_seconds": uptime_seconds
     })
@@ -759,16 +762,22 @@ async def root_handler(request):
 
 
 async def readiness_check(request):
-    """Readiness check endpoint for container orchestration."""
-    if not multi_clients:
+    """Report ready only when at least one Telegram streaming client is connected."""
+    connected_ids = [
+        client_id for client_id, client in multi_clients.items()
+        if isinstance(client_id, int) and client.is_connected()
+    ]
+    if not connected_ids:
         return web.json_response({
             "status": "not_ready",
-            "reason": "No Telegram clients connected"
+            "reason": "No Telethon streaming clients connected",
+            "clients_connected": 0
         }, status=503)
     return web.json_response({
         "status": "ready",
         "service": "filestreambot-pro",
-        "clients_connected": len(multi_clients)
+        "clients_connected": len(connected_ids),
+        "client_ids": sorted(connected_ids)
     })
 
 
