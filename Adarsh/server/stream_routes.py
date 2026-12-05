@@ -40,7 +40,13 @@ def get_streamer(index):
     # A client can be replaced during failover/reconnect; never retain a
     # ByteStreamer bound to the previous disconnected client.
     if streamer is None or streamer.client is not client:
-        streamers[index] = ByteStreamer(client)
+        if streamer is not None:
+            try:
+                asyncio.create_task(streamer.close())
+            except RuntimeError:
+                logger.exception("Unable to schedule retired streamer cleanup")
+        streamer = ByteStreamer(client)
+        streamers[index] = streamer
     return streamers[index]
 
 
@@ -182,6 +188,11 @@ async def media_streamer(request):
         
         # Clean up disconnected clients from work_loads to prevent stale entries
         connected_clients = {k: v for k, v in telethon_clients.items() if v.is_connected()}
+        # Stop cache-maintenance tasks for clients that have been retired.
+        for stale_index in set(streamers) - set(connected_clients):
+            stale_streamer = streamers.pop(stale_index)
+            await stale_streamer.close()
+
         if len(connected_clients) != len(telethon_clients):
             disconnected = set(telethon_clients.keys()) - set(connected_clients.keys())
             logger.warning("Removing disconnected clients from work_loads: %s", disconnected)
@@ -352,7 +363,8 @@ async def media_streamer(request):
             + 1
         )
 
-        status = 206 if range_header else 200
+        is_partial = bool(range_header) or (start_seconds is not None and start > 0)
+        status = 206 if is_partial else 200
 
         headers = {
             "Content-Type": mime_type,
@@ -408,6 +420,7 @@ async def media_streamer(request):
         )
 
         bytes_sent = 0
+        stream_complete = False
 
         try:
             async for chunk in body:
@@ -428,12 +441,14 @@ async def media_streamer(request):
                 bytes_sent += len(chunk)
 
             if bytes_sent != content_length:
-                logger.warning(
+                logger.error(
                     "Incomplete stream for file %s: sent %s of %s bytes",
                     file_id,
                     bytes_sent,
                     content_length
                 )
+            else:
+                stream_complete = True
 
         except (ConnectionResetError, asyncio.CancelledError, ClientConnectionError):
             logger.info(
@@ -442,11 +457,25 @@ async def media_streamer(request):
             )
             return response
 
+        except Exception as error:
+            # Headers are already committed. Close the response instead of
+            # appending an HTTP error body to media bytes.
+            logger.exception("Telegram stream failed for file %s: %s", file_id, error)
+            response.force_close()
+            if request.transport and not request.transport.is_closing():
+                request.transport.close()
+            return response
+
         finally:
             await body.aclose()
 
-        await response.write_eof()
+        if not stream_complete:
+            response.force_close()
+            if request.transport and not request.transport.is_closing():
+                request.transport.close()
+            return response
 
+        await response.write_eof()
         return response
 
     except FIleNotFound:
