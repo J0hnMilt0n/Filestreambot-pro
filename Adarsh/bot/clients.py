@@ -137,6 +137,13 @@ async def initialize_clients():
         if isinstance(client_id, int) and client.is_connected()
     ]
     Var.MULTI_CLIENT = len(connected_ids) > 1
+
+    # If the primary token is unavailable, expose a connected additional bot
+    # through the legacy StreamBot import as well.
+    if 0 not in connected_ids and connected_ids:
+        StreamBot = multi_clients[min(connected_ids)]
+        sys.modules["Adarsh.bot"].StreamBot = StreamBot
+
     logger.info(
         "Telegram streaming pool ready: connected clients=%s; primary_available=%s",
         connected_ids, bool(primary and primary.is_connected())
