@@ -104,7 +104,7 @@ function cachedResponse(records, start, requestedEnd, contentType) {
   return new Response(bytes, { status: 206, headers });
 }
 
-async function handleRange(request, event) {
+async function handleRange(request, trackCachePromise) {
   const range = request.headers.get("Range");
   if (!range || !/^bytes=\d+-\d*$/.test(range)) return fetch(request);
   const match = range.match(/^bytes=(\d+)-(\d*)$/);
@@ -134,7 +134,7 @@ async function handleRange(request, event) {
           response.headers.get("Content-Type"), bytes);
       }).catch(error => console.warn("Stream cache write failed", error));
       // Keep the response flowing while the browser stores a copy in IndexedDB.
-      event.waitUntil(cachePromise);
+      trackCachePromise(cachePromise);
     }
   }
   return response;
@@ -147,7 +147,24 @@ self.addEventListener("fetch", event => {
   if (url.origin !== self.location.origin || !url.pathname.startsWith("/watch/") ||
       (event.request.method !== "GET" && event.request.method !== "HEAD")) return;
   if (event.request.method === "HEAD") return;
+  let finishCacheLifetime;
+  const cacheLifetime = new Promise(resolve => {
+    finishCacheLifetime = resolve;
+  });
+  // Register the lifetime extension synchronously during the fetch event.
+  event.waitUntil(cacheLifetime);
   event.respondWith((async () => {
-    return handleRange(event.request, event);
+    let cacheStarted = false;
+    try {
+      const response = await handleRange(event.request, promise => {
+        cacheStarted = true;
+        promise.then(finishCacheLifetime, finishCacheLifetime);
+      });
+      if (!cacheStarted) finishCacheLifetime();
+      return response;
+    } catch (error) {
+      finishCacheLifetime();
+      throw error;
+    }
   })());
 });
