@@ -122,6 +122,12 @@ async def initialize_clients():
 
     # Crucially, this loop runs even if the primary token failed or is FloodWait-limited.
     all_tokens = TokenParser().parse_from_env()
+    logger.info("Configured additional bot tokens: %s", len(all_tokens))
+    if not all_tokens:
+        logger.warning(
+            "No MULTI_TOKEN1, MULTI_TOKEN2, ... environment variables found; "
+            "only the primary bot can be used"
+        )
     for client_id, token in all_tokens.items():
         existing = multi_clients.get(client_id)
         if existing is not None and existing.is_connected():
