@@ -744,7 +744,7 @@ video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10
 </head>
 <body><main>
 <h1>{safe_title}</h1>
-<video id="video" controls playsinline preload="metadata"></video>
+<video id="video" controls playsinline preload="none"></video>
 <div id="status">Preparing playback and local range cache…</div>
 </main>
 <script>
