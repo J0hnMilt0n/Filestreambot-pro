@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import math
+import mimetypes
 import re
 from urllib.parse import quote, unquote
 
@@ -244,10 +245,13 @@ async def media_streamer(request):
             or f"file_{file_id}"
         )
 
-        mime_type = (
-            file_properties.mime_type
-            or "application/octet-stream"
-        )
+        # Prefer Telegram's MIME type, but infer it from the filename when
+        # Telegram stored the media as a generic document. This is important
+        # for browser playback of formats such as WebM when nosniff is enabled.
+        guessed_mime_type, _ = mimetypes.guess_type(file_name)
+        mime_type = file_properties.mime_type or guessed_mime_type or "application/octet-stream"
+        if mime_type == "application/octet-stream" and guessed_mime_type:
+            mime_type = guessed_mime_type
 
         # Determine the requested byte range.
         range_header = request.headers.get("Range")
@@ -315,6 +319,20 @@ async def media_streamer(request):
             headers["Content-Range"] = (
                 f"bytes {start}-{end}/{file_size}"
             )
+
+        # Browsers and proxies may probe media URLs with HEAD before GET.
+        # Return the same metadata without downloading the Telegram file.
+        if request.method == "HEAD":
+            logger.info(
+                "Media HEAD file=%s size=%s mime=%s status=%s range=%s",
+                file_id, file_size, mime_type, status, range_header
+            )
+            return web.Response(status=status, headers=headers)
+
+        logger.info(
+            "Media GET file=%s size=%s mime=%s status=%s range=%s bytes=%s",
+            file_id, file_size, mime_type, status, range_header, content_length
+        )
 
         response = web.StreamResponse(
             status=status,
