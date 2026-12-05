@@ -174,3 +174,23 @@ Bot also Supported with Channels. Just add bot Channel as Admin. If any new file
 
 - [Me](https://github.com/J0hnMilt0n)
 - Everyone In This Journey !
+
+
+### Persistent Telethon sessions (recommended for Koyeb)
+
+The streaming clients use Telethon. Configure persistent StringSession values so each
+Koyeb restart does not need to authorize every bot token again (repeated bot
+authorization can trigger Telegram FLOOD_WAIT).
+
+1. On your local machine, set `API_ID`, `API_HASH`, `BOT_TOKEN`, and any
+   `MULTI_TOKEN1`, `MULTI_TOKEN2`, etc. in a local `.env` file.
+2. Run `python generate_telethon_sessions.py`.
+3. Copy the printed values into Koyeb environment variables:
+   - `TELETHON_SESSION` for `BOT_TOKEN`
+   - `TELETHON_SESSION_1` for `MULTI_TOKEN1`
+   - `TELETHON_SESSION_2` for `MULTI_TOKEN2`, and so on.
+4. Redeploy the Koyeb service.
+
+Treat every `TELETHON_SESSION*` value like a password. Do not commit it, paste it
+into chat, or include it in deployment logs. If a session is not configured, the
+bot falls back to an in-memory session and will need to reauthorize after restart.
