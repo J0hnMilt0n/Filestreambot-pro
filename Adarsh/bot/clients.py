@@ -63,10 +63,8 @@ async def _start_bot_token(token, label, session_env, max_attempts=2):
     """Start one bot-token client, reusing its persisted MTProto authorization."""
     session_string = os.getenv(session_env, "").strip()
     if session_string:
-        session = StringSession(session_string)
         logger.info("Using persistent Telethon session for %s (%s)", label, session_env)
     else:
-        session = MemorySession()
         logger.warning(
             "%s has no persistent session (%s). A restart must reauthorize this bot "
             "and can trigger Telegram FLOOD_WAIT; generate and configure the session.",
@@ -74,6 +72,9 @@ async def _start_bot_token(token, label, session_env, max_attempts=2):
         )
 
     for attempt in range(1, max_attempts + 1):
+        # Build a fresh session object for every retry; a failed connection
+        # attempt must not reuse a partially initialized session instance.
+        session = StringSession(session_string) if session_string else MemorySession()
         client = create_client(session)
         try:
             logger.info("Starting %s (attempt %s/%s)", label, attempt, max_attempts)
