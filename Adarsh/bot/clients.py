@@ -160,17 +160,30 @@ async def initialize_clients():
             "Telegram media requests will return 503 until a client connects."
         )
 
-    # Pyrogram remains an auxiliary command/sending client, not a stream transport.
+    # Pyrogram handles bot commands and updates; Telethon handles media bytes.
+    # If the primary token is temporarily FloodWait-limited, use a connected
+    # secondary token for the command client instead of disabling bot commands.
     try:
         from pyrogram import Client as PyrogramClient
         if multi_clients.get("pyro") is None:
+            pyro_token = Var.BOT_TOKEN
+            if 0 not in connected_ids and connected_ids:
+                fallback_tokens = TokenParser().parse_from_env()
+                fallback_id = min(connected_ids)
+                pyro_token = fallback_tokens.get(fallback_id, Var.BOT_TOKEN)
+                logger.warning(
+                    "Primary bot is unavailable; using connected secondary bot %s "
+                    "for Pyrogram command updates",
+                    fallback_id
+                )
+
             multi_clients["pyro"] = PyrogramClient(
                 "pyro_bot", api_id=Var.API_ID, api_hash=Var.API_HASH,
-                bot_token=Var.BOT_TOKEN, workers=Var.WORKERS,
-                sleep_threshold=Var.SLEEP_THRESHOLD, no_updates=True
+                bot_token=pyro_token, workers=Var.WORKERS,
+                sleep_threshold=Var.SLEEP_THRESHOLD, no_updates=False
             )
-            logger.info("Pyrogram auxiliary client created")
+            logger.info("Pyrogram command client created with updates enabled")
     except Exception:
-        logger.warning("Failed to create Pyrogram auxiliary client", exc_info=True)
+        logger.warning("Failed to create Pyrogram command client", exc_info=True)
 
     return bool(connected_ids)
