@@ -185,7 +185,7 @@ async function fetchAndSaveGap(url, gap, total, contentType) {
           throw new Error("Expected HTTP 206, received " + response.status);
         }
         const header = response.headers.get("Content-Range");
-        const parsed = header && header.match(/^bytes (\\d+)-(\\d+)\\/(\\d+|\\*)$/);
+        const parsed = header && header.match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/);
         if (!parsed) throw new Error("Missing or invalid Content-Range");
         const actualStart = Number(parsed[1]);
         const actualEnd = Number(parsed[2]);
