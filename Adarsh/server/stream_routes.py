@@ -21,7 +21,8 @@ from Adarsh.utils.youtube_dl import YouTubeStreamer, get_youtube_streamer
 
 logger = logging.getLogger(__name__)
 
-CHUNK_SIZE = 512 * 1024
+CHUNK_SIZE = 256 * 1024
+MAX_RANGE_BYTES = 1024 * 1024
 
 # Track application start time for uptime
 import time
@@ -283,6 +284,13 @@ async def media_streamer(request):
                         "Accept-Ranges": "bytes"
                     }
                 )
+
+        # Bound each ranged response so an open-ended browser request does not
+        # make the server download an entire large video before the player can
+        # issue its next range. This is valid HTTP 206 behavior and also gives
+        # the browser cache small, reusable byte-range records.
+        if range_header and (end - start + 1) > MAX_RANGE_BYTES:
+            end = min(start + MAX_RANGE_BYTES - 1, file_size - 1)
 
         content_length = end - start + 1
 
