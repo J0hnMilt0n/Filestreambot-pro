@@ -66,8 +66,10 @@ def generate_links(log_msg):
     file_name = quote_plus(get_name(log_msg))
     file_hash = get_hash(log_msg)
 
+    # The player page registers the service worker that caches byte ranges
+    # in this viewer's browser. The underlying /watch URL remains the raw stream.
     stream_link = make_url(
-        f"watch/{log_msg.id}/{file_name}?hash={file_hash}"
+        f"player/{log_msg.id}/{file_name}?hash={file_hash}"
     )
 
     online_link = make_url(
