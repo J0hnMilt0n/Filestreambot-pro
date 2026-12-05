@@ -102,55 +102,55 @@ async def initialize_clients():
     for use_proxy in [False]:
         max_retries_per_type = 3
         for retry in range(max_retries_per_type):
-            # Recreate StreamBot with appropriate connection
-            StreamBot = create_client(MemorySession(), use_proxy=use_proxy)
-            multi_clients[0] = StreamBot
-            # Update module-level reference so all imports see the new client
-            sys.modules['Adarsh.bot'].StreamBot = StreamBot
-            
-            try:
-                logging.info("Starting main bot (proxy=%s, attempt %s/%s)...", use_proxy, retry + 1, max_retries_per_type)
-                await StreamBot.start(bot_token=Var.BOT_TOKEN)
-                logging.info("Main bot started successfully with %s", "proxy" if use_proxy else "direct connection")
-                bot_started = True
-                break
-            except Exception as e:
-                logging.warning("Main bot startup failed (proxy=%s, attempt %s/%s): %s", use_proxy, retry + 1, max_retries_per_type, e)
-                
-                # Handle AuthKeyUnregisteredError - delete session and retry
-                if is_auth_key_error(e):
-                    logging.warning("AuthKeyUnregisteredError detected, cleaning up session files...")
-                    cleanup_session_files()
-                    # Force reconnection by creating new client
-                    try:
-                        await StreamBot.disconnect()
-                    except Exception:
-                        pass
-                    # Retry same proxy setting (loop continues)
-                    continue
-                
-                # Handle FloodWaitError - wait for required time
-                wait_time = is_flood_wait_error(e)
-                if wait_time:
-                    logging.warning("FloodWaitError: waiting %ss before retry...", wait_time)
-                    try:
-                        await StreamBot.disconnect()
-                    except Exception:
-                        pass
-                    await asyncio.sleep(wait_time)
-                    # Retry same proxy setting (loop continues)
-                    continue
+                # Recreate StreamBot with appropriate connection
+                StreamBot = create_client(MemorySession(), use_proxy=use_proxy)
+                multi_clients[0] = StreamBot
+                # Update module-level reference so all imports see the new client
+                sys.modules['Adarsh.bot'].StreamBot = StreamBot
                 
                 try:
-                    await StreamBot.disconnect()
-                except Exception:
-                    pass
-                
-                # If last retry for this proxy type, break to try next proxy type
-                if retry == max_retries_per_type - 1:
+                    logging.info("Starting main bot (proxy=%s, attempt %s/%s)...", use_proxy, retry + 1, max_retries_per_type)
+                    await StreamBot.start(bot_token=Var.BOT_TOKEN)
+                    logging.info("Main bot started successfully with %s", "proxy" if use_proxy else "direct connection")
+                    bot_started = True
                     break
-                # Otherwise continue to next retry
-        
+                except Exception as e:
+                    logging.warning("Main bot startup failed (proxy=%s, attempt %s/%s): %s", use_proxy, retry + 1, max_retries_per_type, e)
+                    
+                    # Handle AuthKeyUnregisteredError - delete session and retry
+                    if is_auth_key_error(e):
+                        logging.warning("AuthKeyUnregisteredError detected, cleaning up session files...")
+                        cleanup_session_files()
+                        # Force reconnection by creating new client
+                        try:
+                            await StreamBot.disconnect()
+                        except Exception:
+                            pass
+                        # Retry same proxy setting (loop continues)
+                        continue
+                    
+                    # Handle FloodWaitError - wait for required time
+                    wait_time = is_flood_wait_error(e)
+                    if wait_time:
+                        logging.warning("FloodWaitError: waiting %ss before retry...", wait_time)
+                        try:
+                            await StreamBot.disconnect()
+                        except Exception:
+                            pass
+                        await asyncio.sleep(wait_time)
+                        # Retry same proxy setting (loop continues)
+                        continue
+                    
+                    try:
+                        await StreamBot.disconnect()
+                    except Exception:
+                        pass
+                    
+                    # If last retry for this proxy type, break to try next proxy type
+                    if retry == max_retries_per_type - 1:
+                        break
+                    # Otherwise continue to next retry
+            
         if bot_started:
             break
     
