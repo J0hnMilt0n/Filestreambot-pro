@@ -35,7 +35,7 @@ async function saveRange(url, start, end, total, contentType, bytes) {
   await new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite");
     tx.objectStore(STORE).put({
-      key: url + "|" + start,
+      key: url + "|" + start + "|" + end,
       url, start, end, total, contentType, bytes, created: Date.now()
     });
     tx.oncomplete = resolve;
