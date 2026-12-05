@@ -127,7 +127,14 @@ async def monitor_bot_sessions():
                     # Re-initialize all clients
                     logger.info("Re-initializing all Telegram clients...")
                     await initialize_clients()
-                    
+
+                    # Reinitialization must also restart the command client.
+                    from .bot import multi_clients
+                    pyro_client = multi_clients.get("pyro")
+                    if pyro_client and not pyro_client.is_connected:
+                        await pyro_client.start()
+                        logging.info("Pyrogram client restarted after Telegram reconnect")
+
                     # Verify bot is working
                     from .bot import StreamBot as UpdatedStreamBot
                     bot_info = await UpdatedStreamBot.get_me()
