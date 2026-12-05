@@ -10,13 +10,18 @@ from urllib.parse import quote, unquote
 
 from aiohttp import web
 from aiohttp.client_exceptions import ClientConnectionError
-from telethon.errors import AuthKeyUnregisteredError
+from telethon.errors import AuthKeyUnregisteredError, FloodWaitError
 
 from Adarsh.bot import multi_clients, work_loads
 from Adarsh.vars import Var
 from Adarsh.server.exceptions import FIleNotFound
 from Adarsh.utils.custom_dl import ByteStreamer
 from Adarsh.utils.youtube_dl import YouTubeStreamer, get_youtube_streamer
+from Adarsh.server.telegram_cooldown import (
+    client_cooldown_remaining,
+    client_is_cooling_down,
+    mark_client_cooldown,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -40,6 +45,12 @@ file_client_affinity = {}
 
 def get_streamer(index):
     client = multi_clients[index]
+    # Disable Telethon's hidden short FloodWait sleeps so the application can
+    # put this client into cooldown and route NEW streams to another bot.
+    try:
+        client.flood_sleep_threshold = 0
+    except Exception:
+        pass
     streamer = streamers.get(index)
     # A client can be replaced during failover/reconnect; never retain a
     # ByteStreamer bound to the previous disconnected client.
@@ -187,6 +198,14 @@ async def media_streamer(request):
         
         # Clean up disconnected clients from work_loads to prevent stale entries
         connected_clients = {k: v for k, v in telethon_clients.items() if v.is_connected()}
+        cooling_clients = {
+            k: client_cooldown_remaining(v) for k, v in connected_clients.items()
+            if client_is_cooling_down(v)
+        }
+        available_clients = {
+            k: v for k, v in connected_clients.items()
+            if k not in cooling_clients
+        }
         # Stop cache-maintenance tasks for clients that have been retired.
         for stale_index in set(streamers) - set(connected_clients):
             stale_streamer = streamers.pop(stale_index)
@@ -198,7 +217,18 @@ async def media_streamer(request):
             for idx in disconnected:
                 work_loads.pop(idx, None)
         
-        if not connected_clients:
+        if not available_clients:
+            if cooling_clients:
+                retry_after = min(cooling_clients.values())
+                logger.warning(
+                    "All connected Telegram clients are cooling down after FloodWait: %s",
+                    cooling_clients
+                )
+                return web.Response(
+                    text="Telegram is temporarily rate-limiting the streaming bots. Please retry shortly.",
+                    status=503,
+                    headers={"Retry-After": str(retry_after)}
+                )
             logger.warning("No Telethon clients available for streaming")
             if youtube_id_param and is_youtube_url(youtube_id_param):
                 youtube_id = extract_youtube_id(youtube_id_param)
@@ -214,7 +244,7 @@ async def media_streamer(request):
         # tie breaker, equal-load requests always selected client 1, leaving
         # the other connected bots idle during bursts of browser range requests.
         global client_selection_cursor
-        client_ids = sorted(connected_clients.keys())
+        client_ids = sorted(available_clients.keys())
         rotation_start = client_selection_cursor % len(client_ids)
         client_selection_cursor += 1
         rotated_ids = client_ids[rotation_start:] + client_ids[:rotation_start]
@@ -231,7 +261,7 @@ async def media_streamer(request):
         # one client keeps its ByteStreamer metadata cache hot and avoids
         # Telegram message lookups on every range.
         preferred_client = file_client_affinity.get(file_id)
-        if preferred_client in connected_clients:
+        if preferred_client in available_clients:
             candidates = [preferred_client] + [
                 candidate for candidate in candidates
                 if candidate != preferred_client
@@ -252,6 +282,17 @@ async def media_streamer(request):
                 file_properties = candidate_properties
                 file_client_affinity[file_id] = candidate_index
                 break
+            except FloodWaitError as error:
+                delay = mark_client_cooldown(
+                    telethon_clients[candidate_index],
+                    getattr(error, "seconds", 5)
+                )
+                last_client_error = error
+                logger.warning(
+                    "Telegram client %s hit FloodWait for %s seconds during metadata lookup; cooling it down",
+                    candidate_index, delay
+                )
+                continue
             except AuthKeyUnregisteredError as error:
                 last_client_error = error
                 logger.error(
