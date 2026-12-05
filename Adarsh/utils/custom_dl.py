@@ -33,7 +33,7 @@ class ByteStreamer:
 
         self._cache_lock = asyncio.Lock()
 
-        asyncio.create_task(self.clean_cache())
+        self._clean_task = asyncio.create_task(self.clean_cache())
 
     async def get_file_properties(
         self,
@@ -97,7 +97,8 @@ class ByteStreamer:
         Telegram fails between chunks, resume from the next not-yet-yielded
         chunk rather than reopening the iterator for every chunk.
         """
-        work_loads[index] += 1
+        # A client may be removed from the workload map during reconnect.
+        work_loads[index] = work_loads.get(index, 0) + 1
         current_part = 0
         retries = 5
 
@@ -213,6 +214,16 @@ class ByteStreamer:
         finally:
             logger.debug("Finished streaming after %s parts", current_part)
             work_loads[index] = max(0, work_loads.get(index, 0) - 1)
+
+    async def close(self):
+        """Stop the cache-maintenance task when this streamer is retired."""
+        task = self._clean_task
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     async def clean_cache(self):
 
