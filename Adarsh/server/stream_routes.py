@@ -32,6 +32,10 @@ APP_START_TIME = time.time()
 # One streamer instance per Telegram client.
 streamers = {}
 client_selection_cursor = 0
+# Keep range requests for the same media on the client that already resolved
+# its Telegram message metadata. This avoids repeated get_messages lookups
+# when the browser issues multiple requests during startup and seeking.
+file_client_affinity = {}
 
 
 def get_streamer(index):
@@ -181,11 +185,6 @@ async def media_streamer(request):
         # Filter out non-Telethon clients (like "pyro" Pyrogram client) for streaming
         telethon_clients = {k: v for k, v in multi_clients.items() if isinstance(k, int)}
         
-        # Debug logging
-        logger.info("multi_clients keys: %s, telethon_clients: %s", list(multi_clients.keys()), list(telethon_clients.keys()))
-        for idx, client in telethon_clients.items():
-            logger.info("Client %s: connected=%s", idx, client.is_connected())
-        
         # Clean up disconnected clients from work_loads to prevent stale entries
         connected_clients = {k: v for k, v in telethon_clients.items() if v.is_connected()}
         # Stop cache-maintenance tasks for clients that have been retired.
@@ -227,6 +226,16 @@ async def media_streamer(request):
                 rotation_rank[client_index]
             )
         )
+        # Prefer the client that already resolved this file. Browser video
+        # startup and seeking issue multiple independent Range requests; using
+        # one client keeps its ByteStreamer metadata cache hot and avoids
+        # Telegram message lookups on every range.
+        preferred_client = file_client_affinity.get(file_id)
+        if preferred_client in connected_clients:
+            candidates = [preferred_client] + [
+                candidate for candidate in candidates
+                if candidate != preferred_client
+            ]
         last_client_error = None
         streamer = None
         file_properties = None
@@ -241,6 +250,7 @@ async def media_streamer(request):
                 index = candidate_index
                 streamer = candidate_streamer
                 file_properties = candidate_properties
+                file_client_affinity[file_id] = candidate_index
                 break
             except AuthKeyUnregisteredError as error:
                 last_client_error = error
@@ -251,6 +261,8 @@ async def media_streamer(request):
                 )
                 multi_clients.pop(candidate_index, None)
                 work_loads.pop(candidate_index, None)
+                if file_client_affinity.get(file_id) == candidate_index:
+                    file_client_affinity.pop(file_id, None)
                 await candidate_streamer.client.disconnect()
             except FIleNotFound as error:
                 last_client_error = error
