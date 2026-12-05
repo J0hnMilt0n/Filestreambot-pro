@@ -453,14 +453,21 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
 
         # Determine content length from cached video info
         content_length = None
+        selected_ext = None
         if video_info and video_info.get("formats"):
             # Find the format that matches our stream URL
             for fmt in video_info["formats"]:
                 if fmt.get("url") == stream_url or (fmt.get("manifest_url") and fmt["manifest_url"] == stream_url):
-                    content_length = fmt.get("filesize") or fmt.get("filesize_approx")
+                    content_length = fmt.get("filesize")
+                    selected_ext = fmt.get("ext")
                     break
             # Do not substitute another format's size: it may not match the
             # selected stream URL and would produce invalid Content-Range headers.
+
+        # A time-based seek is approximate; expose it as a byte range so the
+        # response does not claim to contain the complete file.
+        if not range_header and start_seconds is not None:
+            range_header = f"bytes={start_bytes}-"
 
         # Prepare headers for upstream request
         import aiohttp
@@ -502,10 +509,13 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
                                 pass
 
         # Now prepare response headers
+        import mimetypes
+        file_ext = selected_ext or "bin"
+        media_type = mimetypes.guess_type(f"video.{file_ext}")[0] or "application/octet-stream"
         response_headers = {
-            "Content-Type": "video/mp4",
+            "Content-Type": media_type,
             "Accept-Ranges": "bytes",
-            "Content-Disposition": f'inline; filename="youtube_{video_id}.mp4"',
+            "Content-Disposition": f'inline; filename="youtube_{video_id}.{file_ext}"',
             "Cache-Control": "public, max-age=3600",
             "X-Content-Type-Options": "nosniff",
             # CORS headers for video element
@@ -529,6 +539,7 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
                     status=416,
                     headers={"Content-Range": f"bytes */{content_length}", "Accept-Ranges": "bytes"}
                 )
+            end_bytes = end_pos
             response_status = 206
             response_headers["Content-Range"] = f"bytes {start_bytes}-{end_pos}/{content_length}"
             response_headers["Content-Length"] = str(end_pos - start_bytes + 1)
