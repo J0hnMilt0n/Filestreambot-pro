@@ -288,7 +288,9 @@ async function handleRequest(request, trackCachePromise) {
   if (!range) {
     const firstEnd = PREFETCH_RANGE_BYTES - 1;
     const records = await getRanges(url).catch(() => []);
-    const hit = cachedResponse(records, 0, firstEnd);
+    const knownTotal = records.find(item => Number.isFinite(item.total))?.total;
+    const initialEnd = knownTotal ? Math.min(firstEnd, knownTotal - 1) : firstEnd;
+    const hit = cachedResponse(records, 0, initialEnd);
     if (hit) {
       const contentRange = hit.headers.get("Content-Range");
       const parsed = contentRange && contentRange.match(/^bytes 0-(\d+)\/(\d+|\*)$/);
