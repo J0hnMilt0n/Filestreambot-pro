@@ -97,7 +97,7 @@ class ByteStreamer:
                 stream = self.client.iter_download(
                     file_properties.message,
                     offset=offset,
-                    limit=1,
+                    limit=chunk_size,
                     chunk_size=chunk_size,
                     request_size=chunk_size,
                     file_size=file_properties.file_size
