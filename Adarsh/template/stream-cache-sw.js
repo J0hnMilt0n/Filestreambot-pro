@@ -30,13 +30,13 @@ async function getRanges(url) {
   });
 }
 
-async function saveRange(url, start, end, total, bytes) {
+async function saveRange(url, start, end, total, contentType, bytes) {
   const db = await openDb();
   await new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, "readwrite");
     tx.objectStore(STORE).put({
       key: url + "|" + start,
-      url, start, end, total, bytes, created: Date.now()
+      url, start, end, total, contentType, bytes, created: Date.now()
     });
     tx.oncomplete = resolve;
     tx.onerror = () => reject(tx.error);
@@ -104,10 +104,10 @@ function cachedResponse(records, start, requestedEnd, contentType) {
   return new Response(bytes, { status: 206, headers });
 }
 
-async function handleRange(request) {
+async function handleRange(request, event) {
   const range = request.headers.get("Range");
-  if (!range || !/^bytes=\\d+-\\d*$/.test(range)) return fetch(request);
-  const match = range.match(/^bytes=(\\d+)-(\\d*)$/);
+  if (!range || !/^bytes=\d+-\d*$/.test(range)) return fetch(request);
+  const match = range.match(/^bytes=(\d+)-(\d*)$/);
   const start = Number(match[1]);
   const requestedEnd = match[2] ? Number(match[2]) : null;
   const url = request.url;
@@ -124,17 +124,17 @@ async function handleRange(request) {
   const response = await fetch(request);
   if (response.status === 206) {
     const contentRange = response.headers.get("Content-Range");
-    const parsed = contentRange && contentRange.match(/^bytes (\\d+)-(\\d+)\\/(\\d+|\\*)$/);
+    const parsed = contentRange && contentRange.match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/);
     if (parsed) {
       const cacheUrl = url;
       const cachePromise = response.clone().arrayBuffer().then(buffer => {
         const bytes = new Uint8Array(buffer);
         return saveRange(cacheUrl, Number(parsed[1]), Number(parsed[2]),
-          parsed[3] === "*" ? null : Number(parsed[3]), bytes);
+          parsed[3] === "*" ? null : Number(parsed[3]),
+          response.headers.get("Content-Type"), bytes);
       }).catch(error => console.warn("Stream cache write failed", error));
-      // Keep the response flowing to the video element while caching its copy.
-      // The event lifetime is extended by the caller's waitUntil.
-      response.__streamCachePromise = cachePromise;
+      // Keep the response flowing while the browser stores a copy in IndexedDB.
+      event.waitUntil(cachePromise);
     }
   }
   return response;
@@ -148,8 +148,6 @@ self.addEventListener("fetch", event => {
       (event.request.method !== "GET" && event.request.method !== "HEAD")) return;
   if (event.request.method === "HEAD") return;
   event.respondWith((async () => {
-    const response = await handleRange(event.request);
-    if (response.__streamCachePromise) event.waitUntil(response.__streamCachePromise);
-    return response;
+    return handleRange(event.request, event);
   })());
 });
