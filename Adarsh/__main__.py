@@ -115,7 +115,7 @@ async def monitor_bot_sessions():
                     continue
                 
                 if not client.is_connected():
-                    logger.warning("Client %s disconnected, attempting reconnection...", idx)
+                    logging.warning("Client %s disconnected, attempting reconnection...", idx)
                     try:
                         await client.disconnect()
                     except Exception:
@@ -125,7 +125,7 @@ async def monitor_bot_sessions():
                     work_loads.pop(idx, None)
                     
                     # Re-initialize all clients
-                    logger.info("Re-initializing all Telegram clients...")
+                    logging.info("Re-initializing all Telegram clients...")
                     await initialize_clients()
 
                     # Reinitialization must also restart the command client.
@@ -134,16 +134,19 @@ async def monitor_bot_sessions():
                     if pyro_client and not pyro_client.is_connected:
                         await pyro_client.start()
                         logging.info("Pyrogram client restarted after Telegram reconnect")
+                        # Plugin decorators are bound to a specific Pyrogram
+                        # client, so re-register handlers on the replacement.
+                        await load_plugins()
 
                     # Verify bot is working
                     from .bot import StreamBot as UpdatedStreamBot
                     bot_info = await UpdatedStreamBot.get_me()
                     UpdatedStreamBot.username = bot_info.username
-                    logger.info("Bot reconnected successfully: @%s", bot_info.username)
+                    logging.info("Bot reconnected successfully: @%s", bot_info.username)
                     break  # Only need to reinitialize once
                     
         except Exception as e:
-            logger.warning("Session monitor error: %s", e)
+            logging.warning("Session monitor error: %s", e)
             await asyncio.sleep(30)
 
 
