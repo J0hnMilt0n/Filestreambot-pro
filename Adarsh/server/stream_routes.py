@@ -33,9 +33,12 @@ streamers = {}
 
 
 def get_streamer(index):
-    if index not in streamers:
-        streamers[index] = ByteStreamer(multi_clients[index])
-
+    client = multi_clients[index]
+    streamer = streamers.get(index)
+    # A client can be replaced during failover/reconnect; never retain a
+    # ByteStreamer bound to the previous disconnected client.
+    if streamer is None or streamer.client is not client:
+        streamers[index] = ByteStreamer(client)
     return streamers[index]
 
 
@@ -195,44 +198,72 @@ async def media_streamer(request):
                 headers={"Retry-After": "30"}
             )
 
-        # Select the client with the lowest current workload (only connected Telethon clients)
-        index = min(
+        # Try clients in workload order. A single bot may be unauthorized for
+        # the BIN_CHANNEL or temporarily unhealthy while another bot can serve it.
+        candidates = sorted(
             connected_clients.keys(),
             key=lambda client_index: work_loads.get(client_index, 0)
         )
+        last_client_error = None
+        streamer = None
+        file_properties = None
+        index = None
 
-        streamer = get_streamer(index)
-
-        # Try to retrieve Telegram file metadata
-        try:
-            file_properties = await streamer.get_file_properties(file_id)
-        except AuthKeyUnregisteredError:
-            logger.error("AuthKeyUnregisteredError - Telegram session expired, bot needs re-authentication")
-            # Clean up expired session files so next retry creates fresh session
+        for candidate_index in candidates:
+            candidate_streamer = get_streamer(candidate_index)
             try:
-                from Adarsh.bot.clients import cleanup_session_files
-                cleanup_session_files()
-            except Exception:
-                pass
-            # Try YouTube fallback immediately
+                candidate_properties = await candidate_streamer.get_file_properties(file_id)
+                if int(candidate_properties.file_size or 0) <= 0:
+                    raise FIleNotFound
+                index = candidate_index
+                streamer = candidate_streamer
+                file_properties = candidate_properties
+                break
+            except AuthKeyUnregisteredError as error:
+                last_client_error = error
+                logger.error(
+                    "Streaming client %s has an expired authorization; "
+                    "trying another bot client",
+                    candidate_index
+                )
+                multi_clients.pop(candidate_index, None)
+                work_loads.pop(candidate_index, None)
+                await candidate_streamer.client.disconnect()
+            except FIleNotFound as error:
+                last_client_error = error
+                logger.warning(
+                    "Streaming client %s could not access file %s; trying another client",
+                    candidate_index, file_id
+                )
+            except Exception as error:
+                last_client_error = error
+                logger.exception(
+                    "Streaming client %s failed to retrieve file %s; trying another client",
+                    candidate_index, file_id
+                )
+
+        if file_properties is None:
             if youtube_id_param and is_youtube_url(youtube_id_param):
-                logger.info("Falling back to YouTube due to expired session: %s", youtube_id_param)
                 youtube_id = extract_youtube_id(youtube_id_param)
                 youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
-                return await stream_youtube_video(request, youtube_url, youtube_id, start_seconds=start_seconds)
-            return web.Response(
-                text="Telegram session expired, please retry later",
-                status=503,
-                headers={"Retry-After": "30"}
+                logger.warning(
+                    "All Telegram clients failed for file %s; trying YouTube fallback",
+                    file_id
+                )
+                return await stream_youtube_video(
+                    request, youtube_url, youtube_id, start_seconds=start_seconds
+                )
+            if isinstance(last_client_error, FIleNotFound):
+                raise FIleNotFound
+            logger.error(
+                "No connected Telegram bot could retrieve file %s; last error=%r",
+                file_id, last_client_error
             )
-        except FIleNotFound:
-            # Telegram file not found - try YouTube fallback
-            if youtube_id_param and is_youtube_url(youtube_id_param):
-                logger.info("Telegram file %s not found, falling back to YouTube: %s", file_id, youtube_id_param)
-                youtube_id = extract_youtube_id(youtube_id_param)
-                youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
-                return await stream_youtube_video(request, youtube_url, youtube_id, start_seconds=start_seconds)
-            raise  # Re-raise if no YouTube fallback
+            return web.Response(
+                text="Telegram clients could not access this file. Please retry later.",
+                status=503,
+                headers={"Retry-After": "15"}
+            )
 
         file_size = int(file_properties.file_size)
 
