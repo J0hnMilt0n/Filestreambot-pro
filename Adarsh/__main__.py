@@ -36,6 +36,8 @@ else:
     logging.error("BOT_TOKEN not set!")
 
 
+logger = logging.getLogger(__name__)
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
@@ -100,43 +102,31 @@ async def load_plugins():
 
 
 async def monitor_bot_sessions():
-    """Background task to monitor bot sessions and auto-reconnect on expiry."""
-    from .bot import multi_clients, work_loads
-    from .bot.clients import initialize_clients, is_auth_key_error
-    import sys
-    
+    """Reconnect missing bot clients without disrupting healthy streaming clients."""
+    from .bot.clients import initialize_clients
+
     while True:
-        await asyncio.sleep(60)  # Check every minute
-        
+        await asyncio.sleep(60)
         try:
-            # Check all Telethon clients
-            for idx, client in list(multi_clients.items()):
-                if not isinstance(idx, int):  # Skip Pyrogram client
-                    continue
-                
-                if not client.is_connected():
-                    logger.warning("Client %s disconnected, attempting reconnection...", idx)
-                    try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
-                    
-                    # Remove from work_loads
-                    work_loads.pop(idx, None)
-                    
-                    # Re-initialize all clients
-                    logger.info("Re-initializing all Telegram clients...")
-                    await initialize_clients()
-                    
-                    # Verify bot is working
-                    from .bot import StreamBot as UpdatedStreamBot
-                    bot_info = await UpdatedStreamBot.get_me()
-                    UpdatedStreamBot.username = bot_info.username
-                    logger.info("Bot reconnected successfully: @%s", bot_info.username)
-                    break  # Only need to reinitialize once
-                    
-        except Exception as e:
-            logger.warning("Session monitor error: %s", e)
+            active = {
+                idx: client for idx, client in multi_clients.items()
+                if isinstance(idx, int) and client.is_connected()
+            }
+            configured = [
+                idx for idx, client in multi_clients.items()
+                if isinstance(idx, int)
+            ]
+            if len(active) != len(configured):
+                logger.warning(
+                    "Telegram client pool changed: connected=%s configured=%s; "
+                    "attempting to restore only missing clients",
+                    sorted(active), sorted(configured)
+                )
+                await initialize_clients()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Session monitor error")
             await asyncio.sleep(30)
 
 
@@ -200,63 +190,84 @@ async def start_services():
         print("------------------- Initializing Telegram Bot -------------------")
 
         async def init_bot_with_retry():
-            max_retries = 10  # Increased for persistent Telegram issues
-            base_delay = 30  # Start with 30s for Telegram internal issues
             attempt = 0
-            
             while True:
                 attempt += 1
                 try:
-                    logging.info("Starting main bot (attempt %s)", attempt)
-                    
+                    logging.info("Initializing Telegram client pool (attempt %s)", attempt)
                     await initialize_clients()
-                    
-                    # Get updated StreamBot reference after initialization
-                    from .bot import StreamBot as UpdatedStreamBot
-                    
-                    # Verify bot is working
-                    bot_info = await UpdatedStreamBot.get_me()
-                    UpdatedStreamBot.username = bot_info.username
-                    logging.info("Bot health check passed: @%s", bot_info.username)
-                    
-                    # Start Pyrogram client for bot commands (plugins)
+
+                    active_clients = {
+                        idx: client for idx, client in multi_clients.items()
+                        if isinstance(idx, int) and client.is_connected()
+                    }
+                    if not active_clients:
+                        raise RuntimeError(
+                            "No Telethon bot clients connected; waiting before retry"
+                        )
+
+                    # Prefer the primary bot, but accept any connected MULTI_TOKEN
+                    # bot as the active identity when the primary is FloodWait-limited.
+                    active_index = 0 if 0 in active_clients else min(active_clients)
+                    active_bot = active_clients[active_index]
+                    bot_info = await active_bot.get_me()
+                    if active_index != 0:
+                        logger.warning(
+                            "Primary bot unavailable; using additional bot client %s "
+                            "(@%s) for Telegram streaming",
+                            active_index, getattr(bot_info, "username", None)
+                        )
+                        # Keep legacy imports of StreamBot pointed at a live client.
+                        import Adarsh.bot as bot_module
+                        bot_module.StreamBot = active_bot
+                    else:
+                        logger.info(
+                            "Primary bot health check passed: @%s",
+                            getattr(bot_info, "username", None)
+                        )
+
+                    # Start the auxiliary Pyrogram client independently. Its failure
+                    # must not disable the connected Telethon streaming pool.
                     try:
-                        from .bot import multi_clients
-                        PyroBot = multi_clients.get("pyro")
-                        if PyroBot:
-                            await PyroBot.start()
-                            logging.info("Pyrogram client started for bot commands")
-                    except Exception as e:
-                        logging.warning("Failed to start Pyrogram client: %s", e)
-                    
-                    # Initialize plugins after successful bot connection (non-blocking)
+                        pyro = multi_clients.get("pyro")
+                        if pyro and not pyro.is_connected:
+                            await pyro.start()
+                            logger.info("Pyrogram auxiliary client started")
+                    except Exception as error:
+                        logger.warning(
+                            "Pyrogram auxiliary client could not start; "
+                            "Telethon streaming remains available: %s", error
+                        )
+
                     try:
                         await load_plugins()
-                    except Exception as e:
-                        logging.warning("Plugin loading failed (non-fatal): %s", e)
-                    
+                    except Exception:
+                        logger.exception("Plugin loading failed (non-fatal)")
+
                     print("------------------------------ DONE ------------------------------")
                     print()
                     print(f"Bot        =>> {bot_info.first_name}")
                     print(f"Owner      =>> {Var.OWNER_USERNAME}")
+                    print(
+                        "Streaming clients =>> %s",
+                        ", ".join(str(idx) for idx in sorted(active_clients))
+                    )
                     print("------------------------------------------------------------------")
-                    
-                    # Start background session monitor to auto-reconnect on session expiry
+
                     asyncio.create_task(monitor_bot_sessions())
                     return
-                    
-                except Exception as e:
-                    logging.warning("Main bot startup failed (attempt %s): %s", attempt, e)
-                    
-                    try:
-                        await UpdatedStreamBot.disconnect()
-                    except Exception:
-                        pass
-                    
-                    # Exponential backoff: 30s, 60s, 120s, 120s, 120s... (capped at 120s)
-                    delay = min(base_delay * (2 ** (attempt - 1)), 120)
-                    logging.info("Waiting %ss before retry (attempt %s)...", delay, attempt + 1)
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    delay = min(30 * (2 ** min(attempt - 1, 2)), 120)
+                    logger.warning(
+                        "Telegram client initialization attempt %s failed: %s; "
+                        "retrying in %ss",
+                        attempt, error, delay
+                    )
                     await asyncio.sleep(delay)
+
 
         # Start bot initialization in background
         bot_init_task = asyncio.create_task(init_bot_with_retry())
