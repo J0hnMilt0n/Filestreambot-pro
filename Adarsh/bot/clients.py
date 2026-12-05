@@ -2,10 +2,11 @@
 
 import asyncio
 import logging
+import os
 import sys
 
 from telethon import TelegramClient
-from telethon.sessions import MemorySession
+from telethon.sessions import MemorySession, StringSession
 from telethon.errors import RpcCallFailError, AuthKeyUnregisteredError, FloodWaitError
 
 from Adarsh.vars import Var
@@ -58,10 +59,22 @@ async def _disconnect_quietly(client):
             pass
 
 
-async def _start_bot_token(token, label, max_attempts=2):
-    """Start one bot-token client without blocking the rest of the client pool."""
+async def _start_bot_token(token, label, session_env, max_attempts=2):
+    """Start one bot-token client, reusing its persisted MTProto authorization."""
+    session_string = os.getenv(session_env, "").strip()
+    if session_string:
+        session = StringSession(session_string)
+        logger.info("Using persistent Telethon session for %s (%s)", label, session_env)
+    else:
+        session = MemorySession()
+        logger.warning(
+            "%s has no persistent session (%s). A restart must reauthorize this bot "
+            "and can trigger Telegram FLOOD_WAIT; generate and configure the session.",
+            label, session_env
+        )
+
     for attempt in range(1, max_attempts + 1):
-        client = create_client(MemorySession())
+        client = create_client(session)
         try:
             logger.info("Starting %s (attempt %s/%s)", label, attempt, max_attempts)
             await client.start(bot_token=token)
@@ -104,7 +117,7 @@ async def initialize_clients():
 
     primary = multi_clients.get(0)
     if primary is None or not primary.is_connected():
-        primary = await _start_bot_token(Var.BOT_TOKEN, "Primary bot")
+        primary = await _start_bot_token(Var.BOT_TOKEN, "Primary bot", "TELETHON_SESSION")
         if primary is not None:
             StreamBot = primary
             multi_clients[0] = primary
@@ -132,7 +145,11 @@ async def initialize_clients():
         existing = multi_clients.get(client_id)
         if existing is not None and existing.is_connected():
             continue
-        client = await _start_bot_token(token, "Additional bot client %s" % client_id)
+        client = await _start_bot_token(
+            token,
+            "Additional bot client %s" % client_id,
+            "TELETHON_SESSION_%s" % client_id
+        )
         if client is None:
             continue
         multi_clients[client_id] = client
