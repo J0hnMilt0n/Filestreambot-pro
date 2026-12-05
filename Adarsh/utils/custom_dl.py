@@ -80,98 +80,6 @@ class ByteStreamer:
 
         return file_properties
 
-    async def get_chunk(
-        self,
-        file_properties: FileProperties,
-        offset: int,
-        chunk_size: int,
-        retries: int = 5
-    ):
-
-        for attempt in range(retries):
-
-            stream = None
-
-            try:
-
-                stream = self.client.iter_download(
-                    file_properties.message,
-                    offset=offset,
-                    limit=chunk_size,
-                    chunk_size=chunk_size,
-                    request_size=chunk_size,
-                    file_size=file_properties.file_size
-                )
-
-                chunk = await stream.__anext__()
-
-                if not chunk:
-                    return b""
-
-                return bytes(chunk)
-
-            except StopAsyncIteration:
-                return b""
-
-            except FloodWaitError as e:
-
-                delay = max(
-                    int(getattr(e, "seconds", 5)),
-                    1
-                )
-
-                logging.warning(
-                    "Telegram FloodWait: %s seconds",
-                    delay
-                )
-
-                await asyncio.sleep(delay)
-
-            except RPCError as e:
-
-                if attempt == retries - 1:
-                    raise
-
-                delay = min(2 ** attempt, 15)
-
-                logging.warning(
-                    "Telegram RPC error: %s. Retrying in %s seconds",
-                    e,
-                    delay
-                )
-
-                await asyncio.sleep(delay)
-
-            except asyncio.CancelledError:
-                raise
-
-            except Exception:
-
-                if attempt == retries - 1:
-                    raise
-
-                delay = min(2 ** attempt, 15)
-
-                logging.exception(
-                    "Telegram download failed. Retrying in %s seconds",
-                    delay
-                )
-
-                await asyncio.sleep(delay)
-
-            finally:
-
-                if stream is not None:
-
-                    try:
-                        await stream.close()
-                    except Exception:
-                        pass
-
-        raise asyncio.TimeoutError(
-            "Telegram file request failed"
-        )
-
     async def yield_file(
         self,
         file_id: FileProperties,
@@ -182,81 +90,120 @@ class ByteStreamer:
         part_count: int,
         chunk_size: int
     ):
+        """
+        Stream one HTTP byte range using a persistent Telethon iterator.
 
+        The iterator is kept open while sequential chunks are consumed. If
+        Telegram fails between chunks, resume from the next not-yet-yielded
+        chunk rather than reopening the iterator for every chunk.
+        """
         work_loads[index] += 1
-
         current_part = 0
+        retries = 5
 
         try:
-
             while current_part < part_count:
-
-                chunk_offset = (
-                    offset + current_part * chunk_size
+                chunk_offset = offset + current_part * chunk_size
+                remaining_parts = part_count - current_part
+                remaining_bytes = min(
+                    remaining_parts * chunk_size,
+                    file_id.file_size - chunk_offset
                 )
 
-                chunk = await self.get_chunk(
-                    file_id,
-                    chunk_offset,
-                    chunk_size
-                )
-
-                if not chunk:
-
-                    logging.warning(
-                        "Empty Telegram chunk at offset %s",
-                        chunk_offset
-                    )
-
+                if remaining_bytes <= 0:
                     break
 
-                current_part += 1
+                stream = None
+                try:
+                    stream = self.client.iter_download(
+                        file_id.message,
+                        offset=chunk_offset,
+                        limit=remaining_bytes,
+                        chunk_size=chunk_size,
+                        request_size=chunk_size,
+                        file_size=file_id.file_size
+                    )
 
-                if part_count == 1:
+                    async for raw_chunk in stream:
+                        if not raw_chunk:
+                            break
 
-                    yield chunk[
-                        first_part_cut:last_part_cut
-                    ]
+                        chunk = bytes(raw_chunk)
+                        part_index = current_part
+                        current_part += 1
 
-                elif current_part == 1:
+                        if part_index == 0:
+                            chunk = chunk[first_part_cut:]
 
-                    yield chunk[first_part_cut:]
+                        if current_part == part_count:
+                            chunk = chunk[:last_part_cut]
 
-                elif current_part == part_count:
+                        if chunk:
+                            yield chunk
 
-                    yield chunk[:last_part_cut]
+                        if current_part >= part_count:
+                            break
 
-                else:
+                    # A short iterator can occur at EOF or after an upstream
+                    # interruption. The next loop resumes at the next chunk.
+                    if current_part >= part_count:
+                        break
 
-                    yield chunk
+                    logger.warning(
+                        "Telegram iterator ended early for file %s at part %s/%s; resuming",
+                        getattr(file_id.message, "id", "unknown"),
+                        current_part,
+                        part_count
+                    )
+
+                except asyncio.CancelledError:
+                    raise
+                except FloodWaitError as e:
+                    if retries <= 1:
+                        raise
+                    delay = max(int(getattr(e, "seconds", 5)), 1)
+                    retries -= 1
+                    logger.warning("Telegram FloodWait: %s seconds", delay)
+                    await asyncio.sleep(delay)
+                except RPCError as e:
+                    if retries <= 1:
+                        raise
+                    delay = min(2 ** (5 - retries), 15)
+                    retries -= 1
+                    logger.warning(
+                        "Telegram RPC error while streaming; resuming at byte %s in %s seconds: %s",
+                        offset + current_part * chunk_size,
+                        delay,
+                        e
+                    )
+                    await asyncio.sleep(delay)
+                except Exception:
+                    if retries <= 1:
+                        raise
+                    delay = min(2 ** (5 - retries), 15)
+                    retries -= 1
+                    logger.exception(
+                        "Telegram download interrupted; resuming at byte %s in %s seconds",
+                        offset + current_part * chunk_size,
+                        delay
+                    )
+                    await asyncio.sleep(delay)
+                finally:
+                    if stream is not None:
+                        try:
+                            await stream.close()
+                        except Exception:
+                            pass
 
         except asyncio.CancelledError:
-
-            logging.info(
-                "File streaming cancelled"
-            )
-
+            logger.info("File streaming cancelled")
             raise
-
         except Exception:
-
-            logging.exception(
-                "File streaming failed"
-            )
-
+            logger.exception("File streaming failed")
             raise
-
         finally:
-
-            logging.debug(
-                "Finished streaming after %s parts",
-                current_part
-            )
-
-            work_loads[index] = max(
-                0,
-                work_loads.get(index, 0) - 1
-            )
+            logger.debug("Finished streaming after %s parts", current_part)
+            work_loads[index] = max(0, work_loads.get(index, 0) - 1)
 
     async def clean_cache(self):
 
