@@ -13,3 +13,4 @@ Telethon==1.45.0
 TelethonFakeTLS
 python-socks[asyncio]
 yt-dlp==2024.12.13
+cryptg==0.6.1
