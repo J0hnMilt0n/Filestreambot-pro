@@ -203,8 +203,7 @@ async def initialize_clients():
 
     if not all_tokens:
         Var.MULTI_CLIENT = False
-        logging.info("No additional clients found")
-        return
+        logging.info("No additional clients found; continuing with the primary client")
 
     started = 0
 
