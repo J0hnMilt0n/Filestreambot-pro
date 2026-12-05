@@ -409,8 +409,12 @@ async def media_streamer(request):
             return web.Response(status=status, headers=headers)
 
         logger.info(
-            "Media GET file=%s size=%s mime=%s status=%s range=%s bytes=%s",
-            file_id, file_size, mime_type, status, range_header, content_length
+            "Media GET file=%s size=%s mime=%s status=%s range=%s bytes=%s "
+            "fetch_dest=%s fetch_mode=%s user_agent=%s",
+            file_id, file_size, mime_type, status, range_header, content_length,
+            request.headers.get("Sec-Fetch-Dest", "-"),
+            request.headers.get("Sec-Fetch-Mode", "-"),
+            request.headers.get("User-Agent", "-")[:180]
         )
 
         response = web.StreamResponse(
