@@ -389,6 +389,16 @@ async def media_streamer(request):
             )
             return response
 
+        except Exception as e:
+            # Response headers are already committed; close the connection so
+            # the client can detect a truncated body instead of receiving a
+            # misleading second HTTP response.
+            logger.exception("Telegram stream failed for file %s: %s", file_id, e)
+            response.force_close()
+            if request.transport and not request.transport.is_closing():
+                request.transport.close()
+            return response
+
         finally:
             await body.aclose()
 
@@ -506,21 +516,26 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         
         # If we don't have content_length from cache, make a HEAD request (first time only)
         if content_length is None:
+            head_headers = {
+                key: value for key, value in headers_upstream.items()
+                if key.lower() != "range"
+            }
             async with aiohttp.ClientSession(timeout=timeout, connector=connector, cookie_jar=cookie_jar) as session:
-                async with session.head(stream_url, headers=headers_upstream) as resp:
+                async with session.head(stream_url, headers=head_headers) as resp:
                     if resp.status in (200, 206):
-                        cl = resp.headers.get("Content-Length")
-                        if cl:
-                            content_length = int(cl)
-                        # Also check Content-Range for total size
+                        # A full-object HEAD gives the total size. Prefer
+                        # Content-Range when an upstream ignores the no-Range
+                        # request and still returns a partial response.
                         cr = resp.headers.get("Content-Range")
                         if cr and "/" in cr:
                             try:
-                                total_size = int(cr.split("/")[-1])
-                                if content_length is None:
-                                    content_length = total_size
+                                content_length = int(cr.split("/")[-1])
                             except (ValueError, IndexError):
-                                pass
+                                content_length = None
+                        if content_length is None:
+                            cl = resp.headers.get("Content-Length")
+                            if cl:
+                                content_length = int(cl)
 
         # Now prepare response headers
         import mimetypes
