@@ -12,6 +12,7 @@ from telethon.errors import FloodWaitError, RPCError
 from Adarsh.bot import work_loads
 from Adarsh.server.exceptions import FIleNotFound
 from Adarsh.vars import Var
+from Adarsh.server.telegram_cooldown import mark_client_cooldown
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +174,10 @@ class ByteStreamer:
                         raise
                     delay = max(int(getattr(e, "seconds", 5)), 1)
                     retries -= 1
-                    logger.warning("Telegram FloodWait: %s seconds", delay)
+                    logger.warning("Telegram FloodWait: %s seconds; client cooling down for new streams", delay)
+                    mark_client_cooldown(self.client, delay)
+                    # Keep this already-started stream alive; only new streams
+                    # are routed away from this Telegram client.
                     await asyncio.sleep(delay)
                 except RPCError as e:
                     if retries <= 1:
