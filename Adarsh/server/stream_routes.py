@@ -557,9 +557,12 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         # Determine response status and Content-Range
         if range_header:
             if not content_length:
+                # 416 requires a known complete representation length. If
+                # upstream metadata is unavailable, ask the client to retry.
                 return web.Response(
-                    status=416,
-                    headers={"Content-Range": "bytes */*", "Accept-Ranges": "bytes"}
+                    text="Unable to determine video size for byte-range request",
+                    status=503,
+                    headers={"Retry-After": "5", "Accept-Ranges": "bytes"}
                 )
             try:
                 start_bytes, end_pos = parse_range_header(range_header, int(content_length))
@@ -605,7 +608,9 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
                         logger.warning("YouTube stream URL extraction timeout for %s (120s), closing", video_id)
                     else:
                         logger.warning("YouTube stream chunk read timeout for %s (30s), closing", video_id)
-                    break
+                    # A timeout is not a clean end-of-file, even when the
+                    # upstream did not provide a reliable Content-Length.
+                    raise
 
                 if not chunk:
                     continue
