@@ -99,9 +99,9 @@ async def initialize_clients():
     
     # Proxy is disabled: use direct Telegram connections only.
     bot_started = False
-    use_proxy = False
-    max_retries_per_type = 3
-    for retry in range(max_retries_per_type):
+    for use_proxy in [False]:
+        max_retries_per_type = 3
+        for retry in range(max_retries_per_type):
             # Recreate StreamBot with appropriate connection
             StreamBot = create_client(MemorySession(), use_proxy=use_proxy)
             multi_clients[0] = StreamBot
@@ -175,9 +175,9 @@ async def initialize_clients():
         client_started = False
 
         # Proxy is disabled: use a direct connection only.
-        use_proxy = False
-        max_retries_per_type = 3
-        for retry in range(max_retries_per_type):
+        for use_proxy in [False]:
+            max_retries_per_type = 3
+            for retry in range(max_retries_per_type):
                 try:
                     logging.info("Starting client %s (proxy=%s, attempt %s/%s)...", client_id, use_proxy, retry + 1, max_retries_per_type)
                     client = create_client(MemorySession(), use_proxy=use_proxy)
