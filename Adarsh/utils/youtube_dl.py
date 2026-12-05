@@ -832,11 +832,8 @@ class YouTubeStreamer:
                 "Accept-Language": "en-US,en;q=0.9",
                 "Origin": "https://www.youtube.com",
             }
-            if start or end:
-                range_val = f"bytes={start}-"
-                if end:
-                    range_val += str(end)
-                headers["Range"] = range_val
+            if start or end is not None:
+                headers["Range"] = f"bytes={start}-{end if end is not None else ''}"
             
             # Prepare cookies for the streaming request
             cookie_path = self._prepare_cookies()
@@ -893,8 +890,8 @@ class YouTubeStreamer:
             try:
                 chunk = await asyncio.wait_for(content.read(chunk_size), timeout=timeout)
             except asyncio.TimeoutError:
-                logger.warning("Chunk read timeout, stopping stream")
-                break
+                logger.warning("Chunk read timeout; aborting incomplete stream")
+                raise
             if not chunk:
                 break
             yield chunk

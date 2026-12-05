@@ -1,5 +1,6 @@
 #(c) Adarsh-Goel
 import datetime
+import asyncio
 import motor.motor_asyncio
 
 
@@ -8,6 +9,8 @@ class Database:
         self._client = motor.motor_asyncio.AsyncIOMotorClient(uri)
         self.db = self._client[database_name]
         self.col = self.db.users
+        self._index_lock = asyncio.Lock()
+        self._user_index_ready = False
 
     def new_user(self, id):
         return dict(
@@ -15,13 +18,38 @@ class Database:
             join_date=datetime.date.today().isoformat()
         )
 
+    async def _ensure_user_index(self):
+        if self._user_index_ready:
+            return
+        async with self._index_lock:
+            if self._user_index_ready:
+                return
+            # A unique key prevents concurrent registrations from creating
+            # duplicate user documents. Existing duplicate data must be
+            # cleaned up once before this index can be created.
+            await self.col.create_index("id", unique=True)
+            self._user_index_ready = True
+
     async def add_user(self, id):
-        user = self.new_user(id)
-        await self.col.insert_one(user)
-        
+        user_id = int(id)
+        await self._ensure_user_index()
+        await self.col.update_one(
+            {"id": user_id},
+            {"$setOnInsert": self.new_user(user_id)},
+            upsert=True
+        )
+
     async def add_user_pass(self, id, ag_pass):
-        await self.add_user(int(id))
-        await self.col.update_one({'id': int(id)}, {'$set': {'ag_p': ag_pass}})
+        user_id = int(id)
+        await self._ensure_user_index()
+        await self.col.update_one(
+            {"id": user_id},
+            {
+                "$set": {"ag_p": ag_pass},
+                "$setOnInsert": self.new_user(user_id)
+            },
+            upsert=True
+        )
     
     async def get_user_pass(self, id):
         user_pass = await self.col.find_one({'id': int(id)})

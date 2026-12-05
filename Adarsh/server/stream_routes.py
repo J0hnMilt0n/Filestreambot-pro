@@ -29,10 +29,21 @@ streamers = {}
 
 
 def get_streamer(index):
-    if index not in streamers:
-        streamers[index] = ByteStreamer(multi_clients[index])
+    client = multi_clients[index]
+    streamer = streamers.get(index)
 
-    return streamers[index]
+    # Client reconnection replaces the Telethon object. Never keep a streamer
+    # bound to the previous client.
+    if streamer is None or streamer.client is not client:
+        if streamer is not None:
+            try:
+                asyncio.create_task(streamer.close())
+            except RuntimeError:
+                logger.exception("Unable to schedule retired streamer cleanup")
+        streamer = ByteStreamer(client)
+        streamers[index] = streamer
+
+    return streamer
 
 
 def parse_range_header(range_header, file_size):
@@ -173,6 +184,11 @@ async def media_streamer(request):
         
         # Clean up disconnected clients from work_loads to prevent stale entries
         connected_clients = {k: v for k, v in telethon_clients.items() if v.is_connected()}
+        # Retire cache-maintenance tasks for clients that are no longer active.
+        for stale_index in set(streamers) - set(connected_clients):
+            stale_streamer = streamers.pop(stale_index)
+            await stale_streamer.close()
+
         if len(connected_clients) != len(telethon_clients):
             disconnected = set(telethon_clients.keys()) - set(connected_clients.keys())
             logger.warning("Removing disconnected clients from work_loads: %s", disconnected)
@@ -293,7 +309,8 @@ async def media_streamer(request):
             + 1
         )
 
-        status = 206 if range_header else 200
+        is_partial = bool(range_header) or (start_seconds is not None and start > 0)
+        status = 206 if is_partial else 200
 
         headers = {
             "Content-Type": mime_type,
@@ -335,6 +352,7 @@ async def media_streamer(request):
         )
 
         bytes_sent = 0
+        stream_complete = False
 
         try:
             async for chunk in body:
@@ -355,12 +373,14 @@ async def media_streamer(request):
                 bytes_sent += len(chunk)
 
             if bytes_sent != content_length:
-                logger.warning(
+                logger.error(
                     "Incomplete stream for file %s: sent %s of %s bytes",
                     file_id,
                     bytes_sent,
                     content_length
                 )
+            else:
+                stream_complete = True
 
         except (ConnectionResetError, asyncio.CancelledError, ClientConnectionError):
             logger.info(
@@ -369,11 +389,26 @@ async def media_streamer(request):
             )
             return response
 
+        except Exception as e:
+            # Response headers are already committed; close the connection so
+            # the client can detect a truncated body instead of receiving a
+            # misleading second HTTP response.
+            logger.exception("Telegram stream failed for file %s: %s", file_id, e)
+            response.force_close()
+            if request.transport and not request.transport.is_closing():
+                request.transport.close()
+            return response
+
         finally:
             await body.aclose()
 
-        await response.write_eof()
+        if not stream_complete:
+            response.force_close()
+            if request.transport and not request.transport.is_closing():
+                request.transport.close()
+            return response
 
+        await response.write_eof()
         return response
 
     except FIleNotFound:
@@ -442,15 +477,21 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
 
         # Determine content length from cached video info
         content_length = None
+        selected_ext = None
         if video_info and video_info.get("formats"):
             # Find the format that matches our stream URL
             for fmt in video_info["formats"]:
                 if fmt.get("url") == stream_url or (fmt.get("manifest_url") and fmt["manifest_url"] == stream_url):
-                    content_length = fmt.get("filesize") or fmt.get("filesize_approx")
+                    content_length = fmt.get("filesize")
+                    selected_ext = fmt.get("ext")
                     break
-            # If not found, use the first format's size as approximation
-            if content_length is None and video_info["formats"]:
-                content_length = video_info["formats"][0].get("filesize") or video_info["formats"][0].get("filesize_approx")
+            # Do not substitute another format's size: it may not match the
+            # selected stream URL and would produce invalid Content-Range headers.
+
+        # A time-based seek is approximate; expose it as a byte range so the
+        # response does not claim to contain the complete file.
+        if not range_header and start_seconds is not None:
+            range_header = f"bytes={start_bytes}-"
 
         # Prepare headers for upstream request
         import aiohttp
@@ -460,11 +501,8 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             "Accept-Language": "en-US,en;q=0.9",
             "Origin": "https://www.youtube.com",
         }
-        if start_bytes or end_bytes:
-            range_val = f"bytes={start_bytes}-"
-            if end_bytes:
-                range_val += str(end_bytes)
-            headers_upstream["Range"] = range_val
+        if range_header:
+            headers_upstream["Range"] = f"bytes={start_bytes}-{end_bytes if end_bytes is not None else ''}"
 
         cookie_path = yt_streamer._prepare_cookies()
         cookie_jar = None
@@ -478,27 +516,35 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         
         # If we don't have content_length from cache, make a HEAD request (first time only)
         if content_length is None:
+            head_headers = {
+                key: value for key, value in headers_upstream.items()
+                if key.lower() != "range"
+            }
             async with aiohttp.ClientSession(timeout=timeout, connector=connector, cookie_jar=cookie_jar) as session:
-                async with session.head(stream_url, headers=headers_upstream) as resp:
+                async with session.head(stream_url, headers=head_headers) as resp:
                     if resp.status in (200, 206):
-                        cl = resp.headers.get("Content-Length")
-                        if cl:
-                            content_length = int(cl)
-                        # Also check Content-Range for total size
+                        # A full-object HEAD gives the total size. Prefer
+                        # Content-Range when an upstream ignores the no-Range
+                        # request and still returns a partial response.
                         cr = resp.headers.get("Content-Range")
                         if cr and "/" in cr:
                             try:
-                                total_size = int(cr.split("/")[-1])
-                                if content_length is None:
-                                    content_length = total_size
+                                content_length = int(cr.split("/")[-1])
                             except (ValueError, IndexError):
-                                pass
+                                content_length = None
+                        if content_length is None:
+                            cl = resp.headers.get("Content-Length")
+                            if cl:
+                                content_length = int(cl)
 
         # Now prepare response headers
+        import mimetypes
+        file_ext = selected_ext or "bin"
+        media_type = mimetypes.guess_type(f"video.{file_ext}")[0] or "application/octet-stream"
         response_headers = {
-            "Content-Type": "video/mp4",
+            "Content-Type": media_type,
             "Accept-Ranges": "bytes",
-            "Content-Disposition": f'inline; filename="youtube_{video_id}.mp4"',
+            "Content-Disposition": f'inline; filename="youtube_{video_id}.{file_ext}"',
             "Cache-Control": "public, max-age=3600",
             "X-Content-Type-Options": "nosniff",
             # CORS headers for video element
@@ -509,14 +555,27 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         }
 
         # Determine response status and Content-Range
-        if range_header and content_length:
-            # 206 Partial Content
+        if range_header:
+            if not content_length:
+                # 416 requires a known complete representation length. If
+                # upstream metadata is unavailable, ask the client to retry.
+                return web.Response(
+                    text="Unable to determine video size for byte-range request",
+                    status=503,
+                    headers={"Retry-After": "5", "Accept-Ranges": "bytes"}
+                )
+            try:
+                start_bytes, end_pos = parse_range_header(range_header, int(content_length))
+            except (ValueError, TypeError):
+                return web.Response(
+                    status=416,
+                    headers={"Content-Range": f"bytes */{content_length}", "Accept-Ranges": "bytes"}
+                )
+            end_bytes = end_pos
             response_status = 206
-            end_pos = end_bytes if end_bytes is not None else (content_length - 1)
             response_headers["Content-Range"] = f"bytes {start_bytes}-{end_pos}/{content_length}"
             response_headers["Content-Length"] = str(end_pos - start_bytes + 1)
         else:
-            # 200 OK (full content or unknown size)
             response_status = 200
             if content_length:
                 response_headers["Content-Length"] = str(content_length)
@@ -525,6 +584,8 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         await response.prepare(request)
 
         # Now stream the actual content
+        stream_finished = False
+        stream_gen = None
         try:
             stream_gen = yt_streamer.stream_video(
                 youtube_url,
@@ -547,7 +608,9 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
                         logger.warning("YouTube stream URL extraction timeout for %s (120s), closing", video_id)
                     else:
                         logger.warning("YouTube stream chunk read timeout for %s (30s), closing", video_id)
-                    break
+                    # A timeout is not a clean end-of-file, even when the
+                    # upstream did not provide a reliable Content-Length.
+                    raise
 
                 if not chunk:
                     continue
@@ -555,6 +618,18 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
                 await response.write(chunk)
                 bytes_sent += len(chunk)
 
+            expected_bytes = int(response_headers.get("Content-Length", "0") or 0)
+            if expected_bytes and bytes_sent != expected_bytes:
+                logger.error(
+                    "Incomplete YouTube response for %s: sent %s of %s bytes",
+                    video_id, bytes_sent, expected_bytes
+                )
+                response.force_close()
+                if request.transport and not request.transport.is_closing():
+                    request.transport.close()
+                return response
+
+            stream_finished = True
             logger.info("YouTube stream complete for %s: %s bytes sent", video_id, bytes_sent)
 
         except (ConnectionResetError, asyncio.CancelledError):
@@ -562,16 +637,26 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             raise
 
         except Exception as e:
+            # Headers are already committed. Never append an error string to
+            # media bytes; close the connection so clients detect truncation.
             logger.exception("YouTube streaming failed for %s: %s", video_id, e)
-            try:
-                await response.write(
-                    f"YouTube streaming error: {type(e).__name__}: {e}".encode()
-                )
-            except Exception:
-                pass
+            response.force_close()
+            if request.transport and not request.transport.is_closing():
+                request.transport.close()
+            return response
 
         finally:
-            await response.write_eof()
+            if stream_gen is not None:
+                try:
+                    await stream_gen.aclose()
+                except Exception:
+                    logger.debug("YouTube generator cleanup failed", exc_info=True)
+            if stream_finished:
+                await response.write_eof()
+            else:
+                response.force_close()
+                if request.transport and not request.transport.is_closing():
+                    request.transport.close()
 
         return response
 
@@ -592,10 +677,14 @@ async def health_check(request):
     minutes, seconds = divmod(remainder, 60)
     uptime_str = f"{hours}h {minutes}m {seconds}s"
     
+    connected_count = sum(
+        1 for key, client in multi_clients.items()
+        if isinstance(key, int) and client.is_connected()
+    )
     return web.json_response({
         "status": "healthy",
         "service": "filestreambot-pro",
-        "clients_connected": len(multi_clients),
+        "clients_connected": connected_count,
         "uptime": uptime_str,
         "uptime_seconds": uptime_seconds
     })
@@ -623,16 +712,20 @@ async def root_handler(request):
 
 
 async def readiness_check(request):
-    """Readiness check endpoint for container orchestration."""
-    if not multi_clients:
+    """Readiness requires at least one connected Telethon streaming client."""
+    connected_count = sum(
+        1 for key, client in multi_clients.items()
+        if isinstance(key, int) and client.is_connected()
+    )
+    if connected_count == 0:
         return web.json_response({
             "status": "not_ready",
-            "reason": "No Telegram clients connected"
+            "reason": "No connected Telegram streaming clients"
         }, status=503)
     return web.json_response({
         "status": "ready",
         "service": "filestreambot-pro",
-        "clients_connected": len(multi_clients)
+        "clients_connected": connected_count
     })
 
 

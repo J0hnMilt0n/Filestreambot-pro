@@ -106,23 +106,37 @@ def is_flood_wait_error(error):
 
 
 def cleanup_session_files():
-    """Delete any existing session files to force re-authentication."""
-    session_files = [
-        "bot.session",
-        "bot.session-journal",
-        "/tmp/bot.session",
-        "/tmp/bot.session-journal",
-    ]
-    for sf in session_files:
-        try:
-            if os.path.exists(sf):
-                os.unlink(sf)
-                logging.info("Deleted expired session file: %s", sf)
-        except Exception as e:
-            logging.warning("Failed to delete session file %s: %s", sf, e)
+    """Deprecated: this application uses MemorySession, not disk sessions.
+
+    Never delete generic session filenames: they may belong to another
+    process or an unrelated Telegram client.
+    """
+    logging.info("No persistent Telethon session files to clean (MemorySession)")
 
 
 async def initialize_clients():
+    # Reinitialization can happen after one client disconnects. Stop every
+    # previous client before replacing the shared registry.
+    for old_id, old_client in list(multi_clients.items()):
+        try:
+            connected = (
+                old_client.is_connected()
+                if isinstance(old_id, int)
+                else bool(old_client.is_connected)
+            )
+            if connected:
+                await old_client.disconnect()
+        except Exception:
+            logging.exception("Failed to disconnect old client %s", old_id)
+
+    try:
+        from Adarsh.server.stream_routes import streamers
+        old_streamers = list(streamers.values())
+        streamers.clear()
+        for old_streamer in old_streamers:
+            await old_streamer.close()
+    except ImportError:
+        pass
 
     multi_clients.clear()
     work_loads.clear()
@@ -203,8 +217,7 @@ async def initialize_clients():
 
     if not all_tokens:
         Var.MULTI_CLIENT = False
-        logging.info("No additional clients found")
-        return
+        logging.info("No additional clients found; continuing with the primary client")
 
     started = 0
 
@@ -294,7 +307,7 @@ async def initialize_clients():
             bot_token=Var.BOT_TOKEN,
             workers=Var.WORKERS,
             sleep_threshold=Var.SLEEP_THRESHOLD,
-            no_updates=True  # We only need it for sending messages, not receiving
+            no_updates=False  # Plugins register message handlers and require updates
         )
         # Store in multi_clients for plugin access
         multi_clients["pyro"] = PyroBot
