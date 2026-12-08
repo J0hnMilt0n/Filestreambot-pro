@@ -746,12 +746,21 @@ async def youtube_track_stream(request):
 
 
 async def youtube_player_page(request):
-    """Serve a synchronized two-track player for YouTube adaptive formats."""
-    video_id = request.match_info.get("video_id", "")
+    """Serve a synchronized two-track player for YouTube adaptive formats.
+
+    The handler also accepts a YouTube ID from the query string so the
+    existing /player/{telegram_id}/{filename}?id={youtube_id} URL can render
+    this player in place without redirecting or invoking the FFmpeg fallback.
+    """
+    video_id = (
+        request.match_info.get("video_id")
+        or extract_youtube_id(request.query.get("id", ""))
+    )
     if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         return web.Response(text="Invalid YouTube video ID", status=400)
 
-    title = html.escape(request.query.get("title") or f"YouTube video {video_id}")
+    fallback_title = unquote(request.match_info.get("file_name", "")).replace("+", " ")
+    title = html.escape(request.query.get("title") or fallback_title or f"YouTube video {video_id}")
     safe_video_id = json.dumps(video_id)
     page = f"""<!doctype html>
 <html lang="en">
@@ -1090,6 +1099,19 @@ async def player_page(request):
         if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw_id):
             return web.HTTPFound(f"/youtube/{raw_id}?title={quote(file_name)}")
         return web.Response(text="Invalid file ID", status=400)
+
+    # When this player URL carries a YouTube fallback ID, serve the
+    # synchronized video/audio player directly. Do not probe Telegram clients
+    # for a message that may not exist, and do not enter the slow FFmpeg mux
+    # fallback in /watch/.
+    youtube_id_param = request.query.get("id")
+    if youtube_id_param and is_youtube_url(youtube_id_param):
+        youtube_id = extract_youtube_id(youtube_id_param)
+        logger.info(
+            "Serving synchronized YouTube tracks in-place for player file=%s video=%s",
+            file_id, youtube_id
+        )
+        return await youtube_player_page(request)
 
     safe_title = html.escape(file_name or f"Video {file_id}")
     media_url = f"/watch/{file_id}/{quote(file_name or f'file_{file_id}')}"
