@@ -1197,8 +1197,11 @@ audio{{display:none}}
     try {{
       await audio.play();
     }} catch (error) {{
-      status.textContent = "Audio playback was blocked. Press play again to start both tracks.";
-      video.pause();
+      // Audio is a secondary track. A rejected play() during a seek or
+      // buffering must never stop the primary video track. The sync timer
+      // and subsequent playing/seeked events will retry audio playback.
+      status.textContent = "Video is continuing; resynchronizing audio…";
+      console.debug("Audio resync deferred:", error);
     }}
   }};
 
@@ -1217,8 +1220,16 @@ audio{{display:none}}
 
   video.addEventListener("play", syncPlayback);
   video.addEventListener("pause", () => audio.pause());
-  video.addEventListener("seeking", syncAudioPosition);
-  video.addEventListener("seeked", syncAudioPosition);
+  video.addEventListener("seeking", () => {{
+    if (fallbackStarted) syncAudioPosition();
+  }});
+  video.addEventListener("seeked", () => {{
+    if (!fallbackStarted) return;
+    syncAudioPosition();
+    // Resume the secondary track after the browser completes a seek,
+    // without changing the user's video play/pause state.
+    if (!video.paused && !video.ended) syncPlayback();
+  }});
   video.addEventListener("ratechange", () => {{
     if (fallbackStarted) audio.playbackRate = video.playbackRate;
   }});
@@ -1251,8 +1262,10 @@ audio{{display:none}}
   }});
   audio.addEventListener("error", () => {{
     if (fallbackStarted) {{
-      status.textContent = "YouTube audio track failed. Refresh the page to resolve fresh stream URLs.";
-      video.pause();
+      // Do not couple an audio-track failure to the primary video controls.
+      // The video remains usable; audio can be retried after its source recovers.
+      status.textContent = "Video is continuing; the YouTube audio track needs to resynchronize.";
+      console.warn("YouTube audio track error; keeping video playback active.");
     }}
   }});
 
