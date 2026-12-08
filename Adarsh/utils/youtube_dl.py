@@ -134,7 +134,7 @@ class YouTubeStreamer:
         b64_cookies = os.getenv("YOUTUBE_COOKIES_B64")
         if b64_cookies:
             try:
-                decoded = base64.b64decode(b64_cookies, validate=True).decode("utf-8")
+                decoded = base64.b64decode(b64_cookies).decode("utf-8")
                 return write_snapshot(decoded, "YOUTUBE_COOKIES_B64 env var")
             except Exception as exc:
                 logger.warning("Failed to decode YOUTUBE_COOKIES_B64: %s", exc)
