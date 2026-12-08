@@ -411,22 +411,22 @@ class YouTubeStreamer:
             try:
                 info = await run(cmd)
             except Exception as first_error:
-                # One clean retry without cookies; don't repeat the same command
-                # for every format/client combination.
-                logger.warning("yt-dlp metadata extraction failed; retrying once without cookies: %s", first_error)
-                # Remove only this invocation's cookie argument. A transient
-                # network/format failure must not permanently disable valid cookies.
+                # Retry only when the first invocation actually used cookies.
+                # Do not repeat an identical extraction after a no-cookie failure.
                 clean_cmd = list(cmd)
                 try:
                     cookie_index = clean_cmd.index("--cookies")
-                    del clean_cmd[cookie_index:cookie_index + 2]
                 except ValueError:
-                    pass
-                try:
-                    info = await run(clean_cmd)
-                except Exception:
-                    logger.exception("yt-dlp metadata extraction failed on controlled retry")
+                    logger.error("yt-dlp metadata extraction failed without cookies: %s", first_error)
                     info = {"id": video_id, "title": "YouTube Video", "formats": []}
+                else:
+                    logger.warning("yt-dlp metadata extraction failed; retrying once without cookies: %s", first_error)
+                    del clean_cmd[cookie_index:cookie_index + 2]
+                    try:
+                        info = await run(clean_cmd)
+                    except Exception:
+                        logger.exception("yt-dlp metadata extraction failed on the single no-cookie retry")
+                        info = {"id": video_id, "title": "YouTube Video", "formats": []}
             self._info_cache[video_id] = info
             logger.info("yt-dlp metadata ready for %s (Deno available: %s)", video_id, has_deno)
             return info
@@ -542,6 +542,27 @@ class YouTubeStreamer:
             video_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
             audio_formats.sort(key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0), reverse=True)
             video_fmt, audio_fmt = video_formats[0], audio_formats[0]
+            video_url, audio_url = video_fmt.get("url"), audio_fmt.get("url")
+            if not video_url or not audio_url:
+                # Resolve both selected DASH tracks in one yt-dlp invocation.
+                format_selector = f"{video_fmt.get('format_id')}+{audio_fmt.get('format_id')}"
+                resolve_cmd, resolve_env = self._get_base_cmd()
+                resolve_cmd.extend(["-g", "-f", format_selector, url])
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *resolve_cmd, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE, env=resolve_env
+                    )
+                    out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+                    resolved = [line.strip() for line in out.decode().splitlines() if line.strip()]
+                    if proc.returncode == 0 and len(resolved) == 2:
+                        video_url, audio_url = resolved
+                    else:
+                        raise RuntimeError(err.decode(errors="replace")[-1000:] or "yt-dlp did not return two track URLs")
+                finally:
+                    self._cleanup_cookies()
+            if not video_url or not audio_url:
+                raise RuntimeError("Unable to resolve both YouTube media track URLs")
             vcodec = (video_fmt.get("vcodec") or "").lower()
             acodec = (audio_fmt.get("acodec") or "").lower()
             if ("avc" in vcodec or "h264" in vcodec) and ("mp4a" in acodec or "aac" in acodec):
