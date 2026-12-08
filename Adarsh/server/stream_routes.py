@@ -829,16 +829,31 @@ video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10
     syncAudioPosition();
     try {{
       await audio.play();
+      if (fallbackStarted) {{
+        status.textContent = "YouTube audio/video tracks are playing and synchronized.";
+      }}
     }} catch (error) {{
-      status.textContent = "Audio playback was blocked. Press play again to start both tracks.";
-      video.pause();
+      // A seek or buffering event can temporarily interrupt the secondary audio
+      // element. Never stop the primary video because audio failed to resume;
+      // the sync timer will retry while video playback continues.
+      status.textContent = "Resynchronizing audio after seek/buffering…";
+      console.debug("YouTube audio resume deferred", error);
     }}
   }};
 
   video.addEventListener("play", syncPlayback);
   video.addEventListener("pause", () => audio.pause());
-  video.addEventListener("seeking", syncAudioPosition);
-  video.addEventListener("seeked", syncAudioPosition);
+  video.addEventListener("seeking", () => {{
+    if (!fallbackStarted) return;
+    syncAudioPosition();
+  }});
+  video.addEventListener("seeked", () => {{
+    if (!fallbackStarted) return;
+    syncAudioPosition();
+    // Preserve the user's play intent across a seek. The seeked event fires
+    // after the browser has applied the new video position.
+    if (!video.paused && !video.ended) syncPlayback();
+  }});
   video.addEventListener("ratechange", () => {{
     audio.playbackRate = video.playbackRate;
   }});
