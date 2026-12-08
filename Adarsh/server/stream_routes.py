@@ -16,7 +16,11 @@ from Adarsh.bot import multi_clients, work_loads
 from Adarsh.vars import Var
 from Adarsh.server.exceptions import FIleNotFound
 from Adarsh.utils.custom_dl import ByteStreamer
-from Adarsh.utils.youtube_dl import YouTubeStreamer, get_youtube_streamer
+from Adarsh.utils.youtube_dl import (
+    YouTubeStreamer,
+    get_youtube_streamer,
+    load_aiohttp_cookie_jar,
+)
 from Adarsh.server.telegram_cooldown import (
     client_cooldown_remaining,
     client_is_cooling_down,
@@ -297,8 +301,7 @@ async def media_streamer(request):
                 last_client_error = error
                 logger.error(
                     "Streaming client %s has an expired authorization; "
-                    "trying another bot client",
-                    candidate_index
+                    "trying another bot client",                    candidate_index
                 )
                 multi_clients.pop(candidate_index, None)
                 work_loads.pop(candidate_index, None)
@@ -597,8 +600,7 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
                     start_str, end_str = range_str.split("-", 1)
                     if start_str:
                         start_bytes = int(start_str)
-                    if end_str:
-                        end_bytes = int(end_str)
+                    if end_str:                        end_bytes = int(end_str)
             except (ValueError, IndexError):
                 logger.warning("Invalid Range header: %s", range_header)
         
@@ -643,11 +645,7 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             headers_upstream["Range"] = range_val
 
         cookie_path = yt_streamer._prepare_cookies()
-        cookie_jar = None
-        if cookie_path:
-            import http.cookiejar
-            cookie_jar = http.cookiejar.MozillaCookieJar(cookie_path)
-            cookie_jar.load(ignore_discard=True, ignore_expires=True)
+        cookie_jar = load_aiohttp_cookie_jar(cookie_path)
 
         timeout = aiohttp.ClientTimeout(total=300, connect=30, sock_read=30)
         connector = aiohttp.TCPConnector(limit=10)
@@ -897,8 +895,7 @@ async def readiness_check(request):
     """Report ready only when at least one Telegram streaming client is connected."""
     connected_ids = [
         client_id for client_id, client in multi_clients.items()
-        if isinstance(client_id, int) and client.is_connected()
-    ]
+        if isinstance(client_id, int) and client.is_connected()    ]
     if not connected_ids:
         return web.json_response({
             "status": "not_ready",
