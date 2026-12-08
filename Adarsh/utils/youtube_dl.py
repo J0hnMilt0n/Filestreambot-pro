@@ -142,18 +142,15 @@ class YouTubeStreamer:
             "--ignore-errors",
             "--extractor-retries", "3",
             "--socket-timeout", "30",
-            # Use player clients that support SABR (Segmented Adaptive Bitrate)
-            # tv_embedded and android_embedded are known to work with SABR
-            # This is the DEFAULT - individual methods can override
-            "--extractor-args", "youtube:player_client=tv_embedded,android_embedded",
+            # Let the installed yt-dlp release select its current supported
+            # YouTube player clients. Hard-coding old clients breaks as YouTube
+            # retires or changes player APIs.
             # Age-gate bypass
             "--age-limit", "99",
             # NOTE: Removed --extractor-args youtube:skip=hls,dash
             # HLS/DASH are often the ONLY available formats. Skipping them causes
             # "Requested format is not available" for many videos.
-            "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "--referer", "https://www.youtube.com/",
-            "--add-header", "Accept-Language:en-US,en;q=0.9",
         ]
         
         # Add cookies from env var or file
@@ -218,7 +215,7 @@ class YouTubeStreamer:
                 continue
         
         self._has_deno = False
-        logger.warning("Deno not found in any standard location - SABR formats (tv_embedded, android_embedded) may fail")
+        logger.warning("Deno not found in any standard location - YouTube JavaScript challenge solving may be unavailable")
         self._deno_checked = True
         return False
 
@@ -358,13 +355,10 @@ class YouTubeStreamer:
         # Check Deno availability for SABR experiment
         has_deno = await self._check_deno()
         
-        # If Deno is available, try SABR clients first; otherwise skip to web clients
-        if has_deno:
-            player_clients = ["tv_embedded", "android_embedded", "web_embedded", "web", "default"]
-            logger.info("Deno available - trying SABR-compatible clients (tv_embedded, android_embedded)")
-        else:
-            player_clients = ["web_embedded", "web", "default"]
-            logger.warning("Deno NOT available - skipping SABR clients (tv_embedded, android_embedded), using web clients")
+        # Let the installed yt-dlp version select its maintained default
+        # YouTube player clients instead of pinning this code to legacy clients.
+        player_clients = ["default"]
+        logger.info("Using yt-dlp default YouTube player-client selection (Deno available: %s)", has_deno)
         
         # Track if cookies are invalid to avoid retrying with them
         cookies_invalid = False
@@ -436,10 +430,7 @@ class YouTubeStreamer:
                     
                     # Detect invalid cookies - stop using them
                     # NOTE: "requested format is not available" is a FORMAT issue, not a cookie issue
-                    if ("sign in to confirm" in stderr_str.lower() 
-                        or "not a bot" in stderr_str.lower() 
-                        or "please sign in" in stderr_str.lower()
-                        or "skipping cookie file entry due to invalid length" in stderr_str.lower()):
+                    if "skipping cookie file entry due to invalid length" in stderr_str.lower():
                         self._cookies_invalidated = True
                         # Clear cookie content so _prepare_cookies returns None for future attempts
                         self.cookie_content = None
@@ -543,54 +534,18 @@ class YouTubeStreamer:
         # Check Deno availability for SABR experiment
         has_deno = await self._check_deno()
         
-        # If Deno is available, try SABR clients first; otherwise skip to web clients
-        if has_deno:
-            player_clients = ["tv_embedded", "android_embedded", "web_embedded", "web", "default"]
-            logger.info("Deno available - trying SABR-compatible clients (tv_embedded, android_embedded)")
-        else:
-            player_clients = ["web_embedded", "web", "default"]
-            logger.warning("Deno NOT available - skipping SABR clients (tv_embedded, android_embedded), using web clients")
+        # Let the installed yt-dlp version select its maintained default
+        # YouTube player clients instead of pinning this code to legacy clients.
+        player_clients = ["default"]
+        logger.info("Using yt-dlp default YouTube player-client selection (Deno available: %s)", has_deno)
         
-        # Use explicit format IDs that work without Deno (from --list-formats)
-        # These are video+audio combinations that don't require n-challenge solving
-        # Also include m3u8 formats which work without n-challenge
-        # Added more format combinations for better compatibility
-        formats = [
-            quality,
-            "137+140",  # 1080p video + audio
-            "136+140",  # 720p video + audio
-            "135+140",  # 480p video + audio
-            "134+140",  # 360p video + audio
-            "133+140",  # 240p video + audio
-            "160+140",  # 144p video + audio
-            # Additional format combinations (from yt-dlp --list-formats)
-            "248+140",  # 1080p VP9 video + audio
-            "247+140",  # 720p VP9 video + audio
-            "244+140",  # 480p VP9 video + audio
-            "243+140",  # 360p VP9 video + audio
-            "242+140",  # 240p VP9 video + audio
-            "278+140",  # 144p VP9 video + audio
-            # m3u8/HLS formats (work without n-challenge)
-            "232+140",  # 720p m3u8 video + audio
-            "231+140",  # 480p m3u8 video + audio
-            "230+140",  # 360p m3u8 video + audio
-            "229+140",  # 240p m3u8 video + audio
-            "269+140",  # 144p m3u8 video + audio
-            # More m3u8 formats
-            "298+140",  # 1080p m3u8 video + audio
-            "299+140",  # 720p m3u8 video + audio
-            "300+140",  # 480p m3u8 video + audio
-            "301+140",  # 360p m3u8 video + audio
-            "302+140",  # 240p m3u8 video + audio
-            "303+140",  # 144p m3u8 video + audio
-            "best[ext=mp4]/best",
-            "best[protocol^=https]/best",
-            "best[protocol^=m3u8]/best",
-            "best",
-        ]
-        
+        # Try the requested quality once. If unavailable, the auto-format
+        # fallback below lets the current yt-dlp release choose. Historical
+        # hard-coded itag combinations become stale and multiply slow retries.
+        formats = [quality]
+
         # Track if cookies are invalid to avoid retrying with them (instance variable)
-        # self._cookies_invalidated is set when bot detection/format errors occur
+        # self._cookies_invalidated is reserved for an explicitly malformed cookie file
         
         # Try with cookies first, then without cookies
         for use_cookies in [True, False]:
@@ -667,10 +622,7 @@ class YouTubeStreamer:
                         
                         # Detect invalid cookies - stop using them
                         # NOTE: "requested format is not available" is a FORMAT issue, not a cookie issue
-                        if ("sign in to confirm" in stderr_str.lower() 
-                            or "not a bot" in stderr_str.lower() 
-                            or "please sign in" in stderr_str.lower()
-                            or "skipping cookie file entry due to invalid length" in stderr_str.lower()):
+                        if "skipping cookie file entry due to invalid length" in stderr_str.lower():
                             self._cookies_invalidated = True
                             # Clear cookie content so _prepare_cookies returns None for future attempts
                             self.cookie_content = None
@@ -772,10 +724,7 @@ class YouTubeStreamer:
                         logger.warning("Auto-format (client: %s, cookies: %s) failed: %s", player_client, use_cookies, stderr_str)
                         
                         # Detect invalid cookies
-                        if ("sign in to confirm" in stderr_str.lower() 
-                            or "not a bot" in stderr_str.lower() 
-                            or "please sign in" in stderr_str.lower()
-                            or "skipping cookie file entry due to invalid length" in stderr_str.lower()):
+                        if "skipping cookie file entry due to invalid length" in stderr_str.lower():
                             self._cookies_invalidated = True
                             self.cookie_content = None
                             self.cookie_file = None
@@ -799,9 +748,9 @@ class YouTubeStreamer:
         # Provide more context about the failure
         error_msg = f"All stream URL attempts failed for {video_id}. "
         if self._cookies_invalidated:
-            error_msg += "Cookies were invalid (bot detection). "
-        error_msg += "Tried: Invidious (6 instances), yt-dlp with player clients [tv_embedded, android_embedded, web_embedded, web, default], formats [explicit IDs, m3u8, best]. "
-        error_msg += "Check: Deno installed for n-challenge, cookies valid, network access to YouTube/Invidious."
+            error_msg += "The cookie file was rejected as malformed. "
+        error_msg += "Tried Invidious (if configured) and yt-dlp with its default YouTube client selection. "
+        error_msg += "Check cookie validity, current yt-dlp/Deno versions, and whether YouTube allows extraction from this server IP."
         logger.error(error_msg)
         raise Exception(error_msg)
 
