@@ -215,7 +215,7 @@ class YouTubeStreamer:
                 continue
         
         self._has_deno = False
-        logger.warning("Deno not found in any standard location - SABR formats (tv_embedded, android_embedded) may fail")
+        logger.warning("Deno not found in any standard location - YouTube JavaScript challenge solving may be unavailable")
         self._deno_checked = True
         return False
 
@@ -539,16 +539,13 @@ class YouTubeStreamer:
         player_clients = ["default"]
         logger.info("Using yt-dlp default YouTube player-client selection (Deno available: %s)", has_deno)
         
-        # Use explicit format IDs that work without Deno (from --list-formats)
-        # These are video+audio combinations that don't require n-challenge solving
-        # Also include m3u8 formats which work without n-challenge
-        # Added more format combinations for better compatibility
         # Try the requested quality once. If unavailable, the auto-format
         # fallback below lets the current yt-dlp release choose. Historical
         # hard-coded itag combinations become stale and multiply slow retries.
-        formats = [quality]        
+        formats = [quality]
+
         # Track if cookies are invalid to avoid retrying with them (instance variable)
-        # self._cookies_invalidated is set when bot detection/format errors occur
+        # self._cookies_invalidated is reserved for an explicitly malformed cookie file
         
         # Try with cookies first, then without cookies
         for use_cookies in [True, False]:
