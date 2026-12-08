@@ -140,6 +140,7 @@ class YouTubeStreamer:
                 logger.warning("Failed to decode YOUTUBE_COOKIES_B64: %s", exc)
 
         if self.cookie_file and os.path.exists(self.cookie_file):
+            import http.cookiejar
             try:
                 with open(self.cookie_file, "r", encoding="utf-8") as cookie_source:
                     content = cookie_source.read()
