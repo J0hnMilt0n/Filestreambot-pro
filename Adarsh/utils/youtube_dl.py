@@ -500,7 +500,7 @@ class YouTubeStreamer:
                 if not os.path.isfile(candidate):
                     continue
                 stat = os.stat(candidate)
-                if name.endswith(".part") or now - stat.st_mtime > ttl:
+                if (name.endswith(".part") and now - stat.st_mtime > 3600) or now - stat.st_mtime > ttl:
                     try:
                         os.unlink(candidate)
                     except OSError:
