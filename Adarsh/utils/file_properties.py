@@ -153,7 +153,9 @@ async def get_file_ids(
             "Unable to retrieve file properties for message %s",
             id
         )
-        raise FIleNotFound
+        # Preserve the original Telegram exception so the route can distinguish
+        # FloodWait from a missing message and apply the correct failover.
+        raise
 
 
 def get_hash(media_msg) -> str:
