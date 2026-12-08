@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import html
+import json
 from pathlib import Path
 import math
 import mimetypes
@@ -137,6 +138,26 @@ def extract_youtube_id(text: str) -> str:
     return text
 
 
+def youtube_dual_track_fallback_response(video_id: str):
+    """Tell the numeric player to switch to the browser-synchronized YouTube tracks."""
+    logger.info(
+        "Telegram media unavailable for file fallback; switching player to YouTube dual tracks %s",
+        video_id
+    )
+    return web.Response(
+        text="Telegram media is unavailable; switch to the YouTube audio/video tracks.",
+        status=404,
+        headers={
+            "X-YouTube-Fallback": "dual-track",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Range, If-Range, Content-Type",
+            "Access-Control-Expose-Headers": "X-YouTube-Fallback",
+        }
+    )
+
+
 async def media_streamer(request):
     """
     Stream a Telegram file using Telethon with YouTube fallback.
@@ -157,9 +178,11 @@ async def media_streamer(request):
             or request.match_info.get("file_id")
         )
 
-        # Check for YouTube ID in query parameter (fallback)
+        # Optional YouTube fallback ID. Keep the requested /watch/{message_id}/{filename}
+        # URL intact; only use this source if the Telegram file cannot be resolved.
+        # Do not redirect this media route to the standalone /youtube player page.
         youtube_id_param = request.query.get("id")
-        
+
         # Support custom start time via ?start=seconds query parameter
         start_seconds = request.query.get("start")
         start_bytes = 0
@@ -184,6 +207,10 @@ async def media_streamer(request):
             # If path ID is not an integer, check if it's a YouTube URL/ID
             if is_youtube_url(raw_file_id):
                 youtube_id = extract_youtube_id(raw_file_id)
+                # A normal browser navigation gets the synchronized dual-track
+                # player; embedded media requests retain the legacy raw stream.
+                if "text/html" in request.headers.get("Accept", ""):
+                    return web.HTTPFound(f"/youtube/{youtube_id}")
                 youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
                 return await stream_youtube_video(request, youtube_url, youtube_id, start_seconds=start_seconds)
             return web.Response(
@@ -192,6 +219,10 @@ async def media_streamer(request):
             )
 
         if not multi_clients:
+            if youtube_id_param and is_youtube_url(youtube_id_param):
+                youtube_id = extract_youtube_id(youtube_id_param)
+                youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
+                return youtube_dual_track_fallback_response(youtube_id)
             return web.Response(
                 text="Telegram clients are unavailable",
                 status=503
@@ -222,6 +253,10 @@ async def media_streamer(request):
                 work_loads.pop(idx, None)
         
         if not available_clients:
+            if youtube_id_param and is_youtube_url(youtube_id_param):
+                return youtube_dual_track_fallback_response(
+                    extract_youtube_id(youtube_id_param)
+                )
             if cooling_clients:
                 retry_after = min(cooling_clients.values())
                 logger.warning(
@@ -235,9 +270,9 @@ async def media_streamer(request):
                 )
             logger.warning("No Telethon clients available for streaming")
             if youtube_id_param and is_youtube_url(youtube_id_param):
-                youtube_id = extract_youtube_id(youtube_id_param)
-                youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
-                return await stream_youtube_video(request, youtube_url, youtube_id, start_seconds=start_seconds)
+                return youtube_dual_track_fallback_response(
+                    extract_youtube_id(youtube_id_param)
+                )
             return web.Response(
                 text="Telegram clients not ready, please retry in a moment",
                 status=503,
@@ -301,7 +336,8 @@ async def media_streamer(request):
                 last_client_error = error
                 logger.error(
                     "Streaming client %s has an expired authorization; "
-                    "trying another bot client",                    candidate_index
+                    "trying another bot client",
+                    candidate_index
                 )
                 multi_clients.pop(candidate_index, None)
                 work_loads.pop(candidate_index, None)
@@ -323,14 +359,8 @@ async def media_streamer(request):
 
         if file_properties is None:
             if youtube_id_param and is_youtube_url(youtube_id_param):
-                youtube_id = extract_youtube_id(youtube_id_param)
-                youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
-                logger.warning(
-                    "All Telegram clients failed for file %s; trying YouTube fallback",
-                    file_id
-                )
-                return await stream_youtube_video(
-                    request, youtube_url, youtube_id, start_seconds=start_seconds
+                return youtube_dual_track_fallback_response(
+                    extract_youtube_id(youtube_id_param)
                 )
             if isinstance(last_client_error, FIleNotFound):
                 raise FIleNotFound
@@ -577,6 +607,308 @@ async def media_streamer(request):
         )
 
 
+async def youtube_track_stream(request):
+    """Proxy one YouTube DASH track while preserving browser byte-range requests."""
+    video_id = request.match_info.get("video_id", "")
+    track = request.match_info.get("track", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) or track not in ("video", "audio"):
+        return web.Response(text="Invalid YouTube track request", status=400)
+
+    youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+    yt_streamer = await get_youtube_streamer()
+    upstream_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.youtube.com/",
+        "Origin": "https://www.youtube.com",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    for header_name in ("Range", "If-Range"):
+        if request.headers.get(header_name):
+            upstream_headers[header_name] = request.headers[header_name]
+
+    cookie_path = yt_streamer._prepare_cookies()
+    cookie_jar = load_aiohttp_cookie_jar(cookie_path)
+    yt_streamer._cleanup_cookies()
+
+    import aiohttp
+    timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_read=60)
+    try:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            connector=aiohttp.TCPConnector(limit=20),
+            cookie_jar=cookie_jar
+        ) as session:
+            for attempt in range(2):
+                sources = await yt_streamer.get_separate_track_sources(
+                    youtube_url, refresh=bool(attempt)
+                )
+                upstream_url = sources[f"{track}_url"]
+                try:
+                    async with session.request(
+                        request.method,
+                        upstream_url,
+                        headers=upstream_headers,
+                        allow_redirects=True
+                    ) as upstream:
+                        if upstream.status in (403, 410) and attempt == 0:
+                            logger.warning(
+                                "YouTube %s track URL expired for %s; refreshing once",
+                                track, video_id
+                            )
+                            continue
+
+                        if upstream.status not in (200, 206, 416):
+                            error_body = await upstream.content.read(1200)
+                            logger.warning(
+                                "YouTube %s track proxy failed for %s: HTTP %s %s",
+                                track, video_id, upstream.status,
+                                error_body.decode(errors="replace")[-500:]
+                            )
+                            return web.Response(
+                                text=f"YouTube {track} track upstream returned HTTP {upstream.status}",
+                                status=502
+                            )
+
+                        upstream_content_type = upstream.headers.get("Content-Type", "").split(";", 1)[0].lower()
+                        if track == "video" and (
+                            "mpegurl" in upstream_content_type
+                            or "vnd.apple" in upstream_content_type
+                            or upstream_content_type in ("application/x-mpegurl", "application/vnd.apple.mpegurl")
+                        ):
+                            logger.error(
+                                "Refusing HLS manifest as video media for %s: content_type=%s "
+                                "format_id=%s; selected URL is not a standalone video stream",
+                                video_id, upstream_content_type, sources.get("video_format_id")
+                            )
+                            return web.Response(
+                                text="YouTube returned an HLS manifest instead of a direct video stream",
+                                status=502,
+                                headers={"X-YouTube-Track-Error": "hls-manifest"}
+                            )
+
+                        response_headers = {
+                            "Content-Type": upstream_content_type or sources[f"{track}_mime"],
+                            "Accept-Ranges": upstream.headers.get("Accept-Ranges", "bytes"),
+                            "Cache-Control": "private, max-age=30",
+                            "Access-Control-Allow-Origin": "*",
+                            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                            "Access-Control-Allow-Headers": "Range, If-Range, Content-Type",
+                            "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+                            "X-Content-Type-Options": "nosniff",
+                        }
+                        for header_name in ("Content-Length", "Content-Range", "Last-Modified", "ETag"):
+                            value = upstream.headers.get(header_name)
+                            if value:
+                                response_headers[header_name] = value
+
+                        response = web.StreamResponse(
+                            status=upstream.status,
+                            headers=response_headers
+                        )
+                        await response.prepare(request)
+                        if request.method != "HEAD" and upstream.status != 416:
+                            async for chunk in upstream.content.iter_chunked(512 * 1024):
+                                await response.write(chunk)
+                        await response.write_eof()
+                        return response
+                except asyncio.CancelledError:
+                    raise
+                except (ConnectionResetError, ClientConnectionError):
+                    # A downstream disconnect is expected when a media element
+                    # replaces a Range request during seek/rebuffer. If the
+                    # browser is still connected, treat this as an upstream
+                    # YouTube connection failure and retry once.
+                    if request.transport is None or request.transport.is_closing():
+                        logger.info(
+                            "YouTube %s track client disconnected for %s; stopping range transfer",
+                            track, video_id
+                        )
+                        return web.Response(status=499)
+                    if attempt:
+                        raise
+                    logger.warning(
+                        "YouTube %s upstream connection reset for %s; retrying once",
+                        track, video_id
+                    )
+
+                except Exception:
+                    if attempt:
+                        raise
+                    logger.exception(
+                        "YouTube %s track request failed for %s; refreshing URL once",
+                        track, video_id
+                    )
+
+    except asyncio.CancelledError:
+        logger.debug("YouTube %s track request cancelled for %s", track, video_id)
+        raise
+    except (ConnectionResetError, ClientConnectionError) as exc:
+        if request.transport is None or request.transport.is_closing():
+            logger.info(
+                "YouTube %s track browser disconnected for %s; upstream request closed",
+                track, video_id
+            )
+            return web.Response(status=499)
+        logger.exception(
+            "YouTube %s upstream connection failed for %s",
+            track, video_id
+        )
+        return web.Response(
+            text=f"YouTube upstream connection failed: {type(exc).__name__}",
+            status=502
+        )
+    except Exception as exc:
+        if request.transport is None or request.transport.is_closing():
+            logger.info(
+                "YouTube %s track request ended after client disconnect for %s",
+                track, video_id
+            )
+            return web.Response(status=499)
+        logger.exception("YouTube %s track proxy error for %s", track, video_id)
+        return web.Response(
+            text=f"YouTube track proxy failed: {type(exc).__name__}: {exc}",
+            status=502
+        )
+
+    return web.Response(text="Unable to refresh YouTube track URL", status=502)
+
+
+async def youtube_player_page(request):
+    """Serve a synchronized two-track player for YouTube adaptive formats."""
+    video_id = request.match_info.get("video_id", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return web.Response(text="Invalid YouTube video ID", status=400)
+
+    title = html.escape(request.query.get("title") or f"YouTube video {video_id}")
+    safe_video_id = json.dumps(video_id)
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{title}</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#10141d;color:#f5f7fb;font:16px system-ui,sans-serif}}
+main{{max-width:1100px;margin:28px auto;padding:16px}}h1{{font-size:18px;font-weight:600;overflow-wrap:anywhere}}
+video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10px}}
+#status{{color:#aab4c5;font-size:13px;margin-top:10px;min-height:20px}}
+</style>
+</head>
+<body><main>
+<h1>{title}</h1>
+<video id="video" controls playsinline preload="metadata"></video>
+<audio id="audio" preload="metadata"></audio>
+<div id="status">Resolving separate video and audio tracks…</div>
+</main>
+<script>
+(() => {{
+  const video = document.getElementById("video");
+  const audio = document.getElementById("audio");
+  const status = document.getElementById("status");
+  const id = {safe_video_id};
+  const base = "/youtube/" + encodeURIComponent(id) + "/";
+  let syncTimer = null;
+  let audioReady = false;
+
+  const syncAudioPosition = () => {{
+    if (!audioReady || !Number.isFinite(video.currentTime)) return;
+    let target = video.currentTime;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {{
+      target = Math.min(target, Math.max(0, audio.duration - 0.05));
+    }}
+    if (Math.abs(audio.currentTime - target) > 0.2) {{
+      try {{ audio.currentTime = target; }} catch (_) {{}}
+    }}
+  }};
+
+  const syncPlayback = async () => {{
+    if (video.paused || video.ended) {{
+      audio.pause();
+      return;
+    }}
+    if (!audioReady) return;
+    audio.playbackRate = video.playbackRate;
+    audio.volume = video.volume;
+    audio.muted = video.muted;
+    syncAudioPosition();
+    try {{
+      await audio.play();
+      if (fallbackStarted) {{
+        status.textContent = "YouTube audio/video tracks are playing and synchronized.";
+      }}
+    }} catch (error) {{
+      // A seek or buffering event can temporarily interrupt the secondary audio
+      // element. Never stop the primary video because audio failed to resume;
+      // the sync timer will retry while video playback continues.
+      status.textContent = "Resynchronizing audio after seek/buffering…";
+      console.debug("YouTube audio resume deferred", error);
+    }}
+  }};
+
+  video.addEventListener("play", syncPlayback);
+  video.addEventListener("pause", () => audio.pause());
+  video.addEventListener("seeking", () => {{
+    if (!fallbackStarted) return;
+    syncAudioPosition();
+  }});
+  video.addEventListener("seeked", () => {{
+    if (!fallbackStarted) return;
+    syncAudioPosition();
+    // Preserve the user's play intent across a seek. The seeked event fires
+    // after the browser has applied the new video position.
+    if (!video.paused && !video.ended) syncPlayback();
+  }});
+  video.addEventListener("ratechange", () => {{
+    audio.playbackRate = video.playbackRate;
+  }});
+  video.addEventListener("volumechange", () => {{
+    audio.volume = video.volume;
+    audio.muted = video.muted;
+  }});
+  video.addEventListener("waiting", () => audio.pause());
+  video.addEventListener("playing", syncPlayback);
+  video.addEventListener("ended", () => audio.pause());
+
+  audio.addEventListener("loadedmetadata", () => {{
+    audioReady = true;
+    syncAudioPosition();
+    status.textContent = "Separate tracks loaded. Playback and seeking are synchronized.";
+    if (!video.paused) syncPlayback();
+  }});
+  audio.addEventListener("error", () => {{
+    status.textContent = "Audio track failed to load. Refresh the page to resolve fresh YouTube URLs.";
+    video.pause();
+  }});
+  video.addEventListener("error", () => {{
+    status.textContent = "Video track failed to load. Refresh the page to retry.";
+    audio.pause();
+  }});
+
+  syncTimer = window.setInterval(() => {{
+    if (video.paused || video.ended || !audioReady) return;
+    audio.playbackRate = video.playbackRate;
+    if (Math.abs(audio.currentTime - video.currentTime) > 0.35) {{
+      syncAudioPosition();
+    }}
+    if (audio.paused && !video.paused) syncPlayback();
+  }}, 500);
+
+  video.src = base + "video";
+  audio.src = base + "audio";
+  video.load();
+  audio.load();
+  window.addEventListener("pagehide", () => {{
+    if (syncTimer !== null) window.clearInterval(syncTimer);
+    audio.pause();
+    video.pause();
+  }});
+}})();
+</script>
+</body></html>"""
+    return web.Response(text=page, content_type="text/html")
+
+
 async def stream_youtube_video(request, youtube_url: str, video_id: str, start_seconds: float = None):
     """Stream a YouTube video using yt-dlp with full Range request support.
 
@@ -609,26 +941,30 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             estimated_bitrate = 1_000_000  # ~8 Mbps
             start_bytes = int(start_seconds * estimated_bitrate)
 
-        # Get video info from cache (includes content length from formats)
-        # This avoids making a HEAD request for each Range request
-        video_info = await yt_streamer.get_video_info(youtube_url)
-        
-        # Get stream URL
-        stream_url = await yt_streamer.get_stream_url(youtube_url)
+        # Resolve once: either a single muxed upstream URL or a complete,
+        # atomically cached FFmpeg output containing both audio and video.
+        playback = await yt_streamer.get_playback_source(youtube_url)
+        if playback.get("kind") == "file":
+            path = playback["path"]
+            filename = f'youtube_{video_id}{Path(path).suffix}'
+            return web.FileResponse(
+                path,
+                headers={
+                    "Content-Disposition": f'inline; filename="{filename}"',
+                    "Cache-Control": "public, max-age=3600",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Access-Control-Allow-Headers": "Range, Content-Type",
+                    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        stream_url = playback.get("url")
         if not stream_url:
             return web.Response(text="No stream URL found", status=500)
 
-        # Determine content length from cached video info
         content_length = None
-        if video_info and video_info.get("formats"):
-            # Find the format that matches our stream URL
-            for fmt in video_info["formats"]:
-                if fmt.get("url") == stream_url or (fmt.get("manifest_url") and fmt["manifest_url"] == stream_url):
-                    content_length = fmt.get("filesize") or fmt.get("filesize_approx")
-                    break
-            # If not found, use the first format's size as approximation
-            if content_length is None and video_info["formats"]:
-                content_length = video_info["formats"][0].get("filesize") or video_info["formats"][0].get("filesize_approx")
+        upstream_content_type = "video/mp4"
 
         # Prepare headers for upstream request
         import aiohttp
@@ -638,41 +974,65 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             "Accept-Language": "en-US,en;q=0.9",
             "Origin": "https://www.youtube.com",
         }
-        if start_bytes or end_bytes:
-            range_val = f"bytes={start_bytes}-"
-            if end_bytes:
-                range_val += str(end_bytes)
-            headers_upstream["Range"] = range_val
-
         cookie_path = yt_streamer._prepare_cookies()
         cookie_jar = load_aiohttp_cookie_jar(cookie_path)
 
         timeout = aiohttp.ClientTimeout(total=300, connect=30, sock_read=30)
         connector = aiohttp.TCPConnector(limit=10)
         
-        # If we don't have content_length from cache, make a HEAD request (first time only)
-        if content_length is None:
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector, cookie_jar=cookie_jar) as session:
-                async with session.head(stream_url, headers=headers_upstream) as resp:
-                    if resp.status in (200, 206):
-                        cl = resp.headers.get("Content-Length")
+        # HEAD is intentionally un-ranged so Content-Length is the total size
+        # of this exact selected media object.
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector, cookie_jar=cookie_jar) as session:
+            async with session.head(stream_url, headers=headers_upstream) as resp:
+                if resp.status in (403, 410):
+                    # The signed URL expired between extraction and playback.
+                    # Refresh metadata once before committing response headers.
+                    logger.info("YouTube HEAD returned %s; refreshing extraction once", resp.status)
+                    yt_streamer._info_cache.pop(video_id, None)
+                    yt_streamer._stream_url_cache.pop(
+                        f"{video_id}:best[acodec!=none][vcodec!=none]", None
+                    )
+                    playback = await yt_streamer.get_playback_source(youtube_url)
+                    if playback.get("kind") == "file":
+                        path = playback["path"]
+                        return web.FileResponse(
+                            path,
+                            headers={
+                                "Content-Disposition": f'inline; filename="youtube_{video_id}{Path(path).suffix}"',
+                                "Cache-Control": "public, max-age=3600",
+                                "Access-Control-Allow-Origin": "*",
+                                "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+                            },
+                        )
+                    stream_url = playback.get("url")
+                    if not stream_url:
+                        return web.Response(text="Unable to refresh expired YouTube stream URL", status=502)
+                    async with session.head(stream_url, headers=headers_upstream) as retry_resp:
+                        if retry_resp.status not in (200, 206):
+                            return web.Response(text=f"YouTube stream URL refresh failed: HTTP {retry_resp.status}", status=502)
+                        cl = retry_resp.headers.get("Content-Length")
                         if cl:
                             content_length = int(cl)
-                        # Also check Content-Range for total size
-                        cr = resp.headers.get("Content-Range")
-                        if cr and "/" in cr:
-                            try:
-                                total_size = int(cr.split("/")[-1])
-                                if content_length is None:
-                                    content_length = total_size
-                            except (ValueError, IndexError):
-                                pass
+                        upstream_content_type = retry_resp.headers.get("Content-Type", upstream_content_type).split(";", 1)[0]
+                elif resp.status in (200, 206):
+                    cl = resp.headers.get("Content-Length")
+                    if cl:
+                        content_length = int(cl)
+                    upstream_content_type = resp.headers.get("Content-Type", upstream_content_type).split(";", 1)[0]
+                    cr = resp.headers.get("Content-Range")
+                    if cr and "/" in cr:
+                        try:
+                            content_length = int(cr.split("/")[-1])
+                        except (ValueError, IndexError):
+                            pass
+                else:
+                    logger.warning("YouTube upstream HEAD failed: HTTP %s", resp.status)
 
         # Now prepare response headers
         response_headers = {
-            "Content-Type": "video/mp4",
+            "Content-Type": upstream_content_type,
             "Accept-Ranges": "bytes",
-            "Content-Disposition": f'inline; filename="youtube_{video_id}.mp4"',
+            "Content-Disposition": f'inline; filename="youtube_{video_id}"',
             "Cache-Control": "public, max-age=3600",
             "X-Content-Type-Options": "nosniff",
             # CORS headers for video element
@@ -760,18 +1120,30 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
 
 
 async def player_page(request):
-    """Serve a lightweight HTML5 player that enables per-viewer IndexedDB range caching."""
+    """Serve Telegram media first, then fall back to synchronized YouTube tracks."""
+    file_name = unquote(request.match_info.get("file_name", "")).replace("+", " ")
+
+    raw_id = request.match_info.get("id", "")
     try:
-        file_id = int(request.match_info.get("id", ""))
+        file_id = int(raw_id)
     except (TypeError, ValueError):
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw_id):
+            return web.HTTPFound(f"/youtube/{raw_id}?title={quote(file_name)}")
         return web.Response(text="Invalid file ID", status=400)
 
-    file_name = unquote(request.match_info.get("file_name", "")).replace("+", " ")
+    youtube_id_param = request.query.get("id")
+    youtube_id = (
+        extract_youtube_id(youtube_id_param)
+        if youtube_id_param and is_youtube_url(youtube_id_param)
+        else None
+    )
+    safe_youtube_id = json.dumps(youtube_id)
     safe_title = html.escape(file_name or f"Video {file_id}")
     media_url = f"/watch/{file_id}/{quote(file_name or f'file_{file_id}')}"
     if request.query_string:
         media_url += "?" + request.query_string
-    safe_media_url = html.escape(media_url, quote=True)
+    # JSON encoding keeps query separators intact inside the JavaScript string.
+    safe_media_url = json.dumps(media_url)
 
     page = f"""<!doctype html>
 <html lang="en">
@@ -784,23 +1156,127 @@ async def player_page(request):
 *{{box-sizing:border-box}}body{{margin:0;background:#10141d;color:#f5f7fb;font:16px system-ui,sans-serif}}
 main{{max-width:1100px;margin:28px auto;padding:16px}}h1{{font-size:18px;font-weight:600;overflow-wrap:anywhere}}
 video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10px}}
-#status{{color:#aab4c5;font-size:13px;margin-top:10px}}
+audio{{display:none}}
+#status{{color:#aab4c5;font-size:13px;margin-top:10px;min-height:20px}}
 </style>
 </head>
 <body><main>
 <h1>{safe_title}</h1>
 <video id="video" controls playsinline preload="none"></video>
-<div id="status">Preparing playback and local range cache…</div>
+<audio id="audio" preload="metadata"></audio>
+<div id="status">Preparing Telegram playback and local range cache…</div>
 </main>
 <script>
 (() => {{
   const video = document.getElementById("video");
+  const audio = document.getElementById("audio");
   const status = document.getElementById("status");
-  const source = "{safe_media_url}";
+  const source = {safe_media_url};
   const sourceUrl = new URL(source, location.href).href;
+  const youtubeId = {safe_youtube_id};
+  let fallbackStarted = false;
+  let audioReady = false;
+  let syncTimer = null;
+
+  const syncAudioPosition = () => {{
+    if (!audioReady || !Number.isFinite(video.currentTime)) return;
+    let target = video.currentTime;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {{
+      target = Math.min(target, Math.max(0, audio.duration - 0.05));
+    }}
+    if (Math.abs(audio.currentTime - target) > 0.2) {{
+      try {{ audio.currentTime = target; }} catch (_) {{}}
+    }}
+  }};
+
+  const syncPlayback = async () => {{
+    if (video.paused || video.ended) {{
+      audio.pause();
+      return;
+    }}
+    if (!audioReady || !fallbackStarted) return;
+    audio.playbackRate = video.playbackRate;
+    audio.volume = video.volume;
+    audio.muted = video.muted;
+    syncAudioPosition();
+    try {{
+      await audio.play();
+    }} catch (error) {{
+      // Audio is a secondary track. A rejected play() during a seek or
+      // buffering must never stop the primary video track. The sync timer
+      // and subsequent playing/seeked events will retry audio playback.
+      status.textContent = "Video is continuing; resynchronizing audio…";
+      console.debug("Audio resync deferred:", error);
+    }}
+  }};
+
+  const startYoutubeFallback = () => {{
+    if (!youtubeId || fallbackStarted) return;
+    fallbackStarted = true;
+    status.textContent = "Telegram file unavailable. Starting direct YouTube audio/video streams…";
+    const base = "/youtube/" + encodeURIComponent(youtubeId) + "/";
+    video.pause();
+    audio.pause();
+    video.src = base + "video";
+    audio.src = base + "audio";
+    video.load();
+    audio.load();
+  }};
+
+  video.addEventListener("play", syncPlayback);
+  video.addEventListener("pause", () => audio.pause());
+  video.addEventListener("seeking", () => {{
+    if (fallbackStarted) syncAudioPosition();
+  }});
+  video.addEventListener("seeked", () => {{
+    if (!fallbackStarted) return;
+    syncAudioPosition();
+    // Resume the secondary track after the browser completes a seek,
+    // without changing the user's video play/pause state.
+    if (!video.paused && !video.ended) syncPlayback();
+  }});
+  video.addEventListener("ratechange", () => {{
+    if (fallbackStarted) audio.playbackRate = video.playbackRate;
+  }});
+  video.addEventListener("volumechange", () => {{
+    if (!fallbackStarted) return;
+    audio.volume = video.volume;
+    audio.muted = video.muted;
+  }});
+  video.addEventListener("waiting", () => audio.pause());
+  video.addEventListener("playing", syncPlayback);
+  video.addEventListener("ended", () => audio.pause());
+  video.addEventListener("error", () => {{
+    if (!fallbackStarted && youtubeId) {{
+      startYoutubeFallback();
+    }} else if (fallbackStarted) {{
+      status.textContent = "YouTube video track failed. Refresh the page to resolve fresh stream URLs.";
+      audio.pause();
+    }} else {{
+      status.textContent = "Telegram media could not be loaded.";
+    }}
+  }});
+
+  audio.addEventListener("loadedmetadata", () => {{
+    audioReady = true;
+    syncAudioPosition();
+    if (fallbackStarted) {{
+      status.textContent = "Direct YouTube tracks loaded. Playback and seeking are synchronized.";
+      if (!video.paused) syncPlayback();
+    }}
+  }});
+  audio.addEventListener("error", () => {{
+    if (fallbackStarted) {{
+      // Do not couple an audio-track failure to the primary video controls.
+      // The video remains usable; audio can be retried after its source recovers.
+      status.textContent = "Video is continuing; the YouTube audio track needs to resynchronize.";
+      console.warn("YouTube audio track error; keeping video playback active.");
+    }}
+  }});
+
   navigator.serviceWorker?.addEventListener("message", event => {{
     const data = event.data || {{}};
-    if (data.url !== sourceUrl) return;
+    if (data.url !== sourceUrl || fallbackStarted) return;
     const cachedMb = (data.cachedBytes / (1024 * 1024)).toFixed(1);
     const totalMb = (data.total / (1024 * 1024)).toFixed(1);
     if (data.type === "CACHE_PROGRESS") {{
@@ -811,27 +1287,43 @@ video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10
       status.textContent = "Cache paused at " + cachedMb + " / " + totalMb + " MB. Keep this page open; playback or another seek will resume caching.";
     }}
   }});
+
+  syncTimer = window.setInterval(() => {{
+    if (!fallbackStarted || video.paused || video.ended || !audioReady) return;
+    audio.playbackRate = video.playbackRate;
+    if (Math.abs(audio.currentTime - video.currentTime) > 0.35) {{
+      syncAudioPosition();
+    }}
+    if (audio.paused && !video.paused) syncPlayback();
+  }}, 500);
+
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {{}});
-  const start = () => {{
+  const startTelegramPlayback = () => {{
     video.src = source;
-    status.textContent = "Playback started. The complete video will be cached locally in the background.";
+    status.textContent = "Trying Telegram playback first…";
   }};
   if (!("serviceWorker" in navigator) || !("indexedDB" in window)) {{
-    status.textContent = "Browser caching is unavailable; streaming directly.";
-    start();
-    return;
+    status.textContent = "Browser range caching is unavailable; trying Telegram playback directly.";
+    startTelegramPlayback();
+  }} else {{
+    navigator.serviceWorker.register("/sw.js", {{scope:"/"}})
+      .then(() => navigator.serviceWorker.ready)
+      .then(() => {{
+        if (navigator.serviceWorker.controller) startTelegramPlayback();
+        else navigator.serviceWorker.addEventListener("controllerchange", startTelegramPlayback, {{once:true}});
+      }})
+      .catch(error => {{
+        console.warn("Range cache registration failed", error);
+        status.textContent = "Local range cache unavailable; trying Telegram playback directly.";
+        startTelegramPlayback();
+      }});
   }}
-  navigator.serviceWorker.register("/sw.js", {{scope:"/"}})
-    .then(() => navigator.serviceWorker.ready)
-    .then(() => {{
-      if (navigator.serviceWorker.controller) start();
-      else navigator.serviceWorker.addEventListener("controllerchange", start, {{once:true}});
-    }})
-    .catch(error => {{
-      console.warn("Range cache registration failed", error);
-      status.textContent = "Streaming directly; local cache could not be enabled.";
-      start();
-    }});
+
+  window.addEventListener("pagehide", () => {{
+    if (syncTimer !== null) window.clearInterval(syncTimer);
+    audio.pause();
+    video.pause();
+  }});
 }})();
 </script>
 </body></html>"""
@@ -886,7 +1378,8 @@ async def root_handler(request):
             "ready": "/ready",
             "stream": "/watch/{message_id}/{filename}",
             "download": "/dl/{message_id}/{filename}",
-            "youtube_fallback": "?id=youtube_id_or_url"
+            "youtube_fallback": "?id=youtube_id_or_url",
+            "youtube_player": "/youtube/{video_id}"
         }
     })
 
@@ -928,6 +1421,8 @@ routes = [
     web.get("/health", health_check),
     web.get("/sw.js", stream_cache_service_worker),
     web.get("/player/{id}/{file_name}", player_page),
+    web.get("/youtube/{video_id}", youtube_player_page),
+    web.get("/youtube/{video_id}/{track}", youtube_track_stream),
     web.get("/ready", readiness_check),
     web.get("/watch/{id}/{file_name}", media_streamer),
     web.get("/dl/{id}/{file_name}", media_streamer),
