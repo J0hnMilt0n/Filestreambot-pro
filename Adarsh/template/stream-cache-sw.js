@@ -306,6 +306,9 @@ async function handleRequest(request, trackCachePromise) {
     headers.set("Range", "bytes=0-" + firstEnd);
     const rangedRequest = new Request(request, { headers });
     const response = await fetch(rangedRequest);
+    // The origin marks an actual Telegram-to-YouTube fallback explicitly.
+    // Preserve its response and header; never convert it into a Telegram cache entry.
+    if (response.headers.get("X-YouTube-Fallback") === "dual-track") return response;
     if (response.status !== 206) {
       return new Response("The video server did not return a partial response.", {
         status: 502,
@@ -396,15 +399,10 @@ self.addEventListener("fetch", event => {
   if (url.origin !== self.location.origin ||
       (event.request.method !== "GET" && event.request.method !== "HEAD")) return;
 
-  // YouTube fallback is a synchronized pair of independent audio/video
-  // resources, not one cacheable Telegram file. Let both /youtube/* track
-  // requests and the legacy /watch/youtube?id=... navigation bypass this
-  // single-resource IndexedDB range cache entirely.
-  const youtubeId = url.searchParams.get("id") || "";
-  const youtubeFallback = url.pathname === "/watch/youtube" ||
-    /^[A-Za-z0-9_-]{11}$/.test(youtubeId) ||
-    /(?:youtube\.com\/watch\?v=|youtu\.be\/)[A-Za-z0-9_-]{11}/i.test(youtubeId);
-  if (youtubeFallback || !url.pathname.startsWith("/watch/")) return;
+  // The standalone YouTube player is not a Telegram file. Numeric
+  // /watch/{message_id}/{filename}?id={youtube_id} URLs must still use the
+  // Telegram range cache; the query ID is only a fallback, not the source.
+  if (url.pathname === "/watch/youtube" || !url.pathname.startsWith("/watch/")) return;
   if (event.request.method === "HEAD") return;
 
   let finishLifetime;
