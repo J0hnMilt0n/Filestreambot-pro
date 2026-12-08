@@ -377,438 +377,219 @@ class YouTubeStreamer:
         return None
 
     async def get_video_info(self, url: str) -> dict:
-        """Get video metadata. Try Invidious FIRST (fast), then yt-dlp as fallback."""
+        """Extract and cache yt-dlp metadata, with at most one cookie fallback."""
+        import json
         video_id = self._extract_video_id(url)
-        
-        # Check cache first
-        if video_id in self._info_cache:
-            logger.info("Using cached video info for %s", video_id)
-            return self._info_cache[video_id]
-        
-        # Try Invidious FIRST (fast, no yt-dlp subprocess)
-        logger.info("Trying Invidious for video info: %s", video_id)
-        info = await self._get_invidious_info(video_id)
-        if info and info.get("formats"):
-            self._info_cache[video_id] = info
-            self._cleanup_cookies()
-            return info
-        
-        # Fallback to yt-dlp with limited attempts
-        logger.info("Invidious failed, trying yt-dlp for video info...")
-        
-        # Check Deno availability for SABR experiment
+        cached = self._info_cache.get(video_id)
+        if cached:
+            return cached
+
         has_deno = await self._check_deno()
-        
-        # Let the installed yt-dlp version select its maintained default
-        # YouTube player clients instead of pinning this code to legacy clients.
-        player_clients = ["default"]
-        logger.info("Using yt-dlp default YouTube player-client selection (Deno available: %s)", has_deno)
-        
-        # Track if cookies are invalid to avoid retrying with them
-        cookies_invalid = False
-        
-        # Try with cookies first, then without cookies if cookies fail
-        for use_cookies in [True, False]:
-            if not use_cookies:
-                logger.info("Trying without cookies...")
-            
-            for player_client in player_clients:
-                cmd, env = self._get_base_cmd()
-                
-                # Remove cookies if not using them OR if cookies are invalid
-                if not use_cookies or self._cookies_invalidated:
-                    try:
-                        idx = cmd.index("--cookies")
-                        cmd.pop(idx)
-                        cmd.pop(idx)
-                        logger.debug("Removed --cookies from cmd (use_cookies=%s, invalidated=%s)", use_cookies, self._cookies_invalidated)
-                    except ValueError:
-                        pass
-                
-                logger.debug("Trying video info: client=%s, cookies=%s, invalidated=%s", player_client, use_cookies, self._cookies_invalidated)
-                
-                if player_client == "default":
-                    try:
-                        idx = cmd.index("--extractor-args")
-                        cmd.pop(idx)
-                        cmd.pop(idx)
-                    except ValueError:
-                        pass
-                else:
-                    try:
-                        idx = cmd.index("--extractor-args")
-                        cmd[idx+1] = f"youtube:player_client={player_client}"
-                    except ValueError:
-                        cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
-                
-                cmd.extend(["--dump-json", "--no-download", "--skip-download", url])
-                
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        env=env
-                    )
-                    try:
-                        # Reduced timeout from 60s to 30s for faster fallback
-                        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
-                    except asyncio.TimeoutError:
-                        proc.kill()
-                        await proc.communicate()
-                        logger.warning("Video info timeout (client: %s, cookies: %s)", player_client, use_cookies)
-                        continue
-                    
-                    if proc.returncode == 0:
-                        stdout_str = stdout.decode().strip()
-                        if stdout_str:
-                            import json
-                            info = json.loads(stdout_str)
-                            logger.info("Got video info with player_client: %s (cookies: %s)", player_client, use_cookies)
-                            self._info_cache[video_id] = info
-                            self._cleanup_cookies()
-                            return info
-                    
-                    stderr_str = stderr.decode()[:300]
-                    logger.warning("Video info failed (client: %s, cookies: %s): %s", player_client, use_cookies, stderr_str)
-                    
-                    # Detect invalid cookies - stop using them
-                    # NOTE: "requested format is not available" is a FORMAT issue, not a cookie issue
-                    if "skipping cookie file entry due to invalid length" in stderr_str.lower():
-                        self._cookies_invalidated = True
-                        # Clear cookie content so _prepare_cookies returns None for future attempts
-                        self.cookie_content = None
-                        # Also invalidate cookie file path so it won't be used again
-                        self.cookie_file = None
-                        # Clear stream URL cache since cookies changed
-                        self._stream_url_cache.clear()
-                        self._cleanup_cookies()
-                        logger.warning("Cookies appear invalid (bot detection or format error), cleared cookies and will skip cookie attempts")
-                    
-                    # If "no longer supported" or "video unavailable" error, try next client immediately
-                    if ("no longer supported" in stderr_str.lower() 
-                        or "video is unavailable" in stderr_str.lower()
-                        or "no longer supported in this application or device" in stderr_str.lower()):
-                        continue
-                    
-                except Exception as e:
-                    logger.warning("Video info exception (client: %s, cookies: %s): %s", player_client, use_cookies, e)
-        
-        # Last resort: basic command (with Deno PATH for n challenge)
-        logger.info("All player clients failed, trying basic command...")
-        try:
-            basic_cmd = [
-                self.yt_dlp_path,
-                "--no-check-certificates",
-                "--no-warnings",
-                "--ignore-errors",
-                "--dump-json",
-                "--no-download",
-                "--skip-download",
-                url
-            ]
-            cookie_path = self._prepare_cookies()
-            if cookie_path:
-                basic_cmd.extend(["--cookies", cookie_path])
-            
-            # Ensure Deno is in PATH for basic command too
-            import os
-            env = os.environ.copy()
-            deno_path = "/root/.deno/bin"
-            if deno_path not in env.get("PATH", ""):
-                env["PATH"] = deno_path + ":" + env.get("PATH", "")
-            for p in ["/usr/local/bin", "/usr/bin", "/opt/deno"]:
-                if p not in env.get("PATH", ""):
-                    env["PATH"] = p + ":" + env.get("PATH", "")
-            
+        env = os.environ.copy()
+        deno_path = "/root/.deno/bin"
+        if deno_path not in env.get("PATH", ""):
+            env["PATH"] = deno_path + ":" + env.get("PATH", "")
+        cmd, _ = self._get_base_cmd()
+        cmd.extend(["--dump-single-json", "--no-warnings", "--no-playlist", "--skip-download", url])
+
+        async def run(command):
             proc = await asyncio.create_subprocess_exec(
-                *basic_cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env
+                *command, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, env=env
             )
             try:
-                # Reduced timeout from 60s to 30s for faster fallback
-                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=60)
             except asyncio.TimeoutError:
                 proc.kill()
                 await proc.communicate()
-                logger.warning("Basic video info timeout")
-            else:
-                if proc.returncode == 0:
-                    stdout_str = stdout.decode().strip()
-                    if stdout_str:
-                        import json
-                        info = json.loads(stdout_str)
-                        logger.info("Got video info with basic command")
-                        self._info_cache[video_id] = info
-                        self._cleanup_cookies()
-                        return info
-        except Exception as e:
-            logger.warning("Basic video info exception: %s", e)
-        
-        self._cleanup_cookies()
-        logger.error("All video info attempts failed for %s", video_id)
-        # Return minimal info so streaming can still attempt
-        minimal_info = {"id": video_id, "title": "YouTube Video", "formats": []}
-        self._info_cache[video_id] = minimal_info
-        return minimal_info
+                raise RuntimeError("yt-dlp metadata extraction timed out")
+            if proc.returncode != 0 or not out.strip():
+                raise RuntimeError(err.decode(errors="replace")[-1200:] or "yt-dlp returned no metadata")
+            return json.loads(out.decode())
+
+        try:
+            try:
+                info = await run(cmd)
+            except Exception as first_error:
+                # One clean retry without cookies; don't repeat the same command
+                # for every format/client combination.
+                logger.warning("yt-dlp metadata extraction failed; retrying once without cookies: %s", first_error)
+                self._cookies_invalidated = True
+                self.cookie_content = None
+                self.cookie_file = None
+                self._cleanup_cookies()
+                clean_cmd, _ = self._get_base_cmd()
+                clean_cmd.extend(["--dump-single-json", "--no-warnings", "--no-playlist", "--skip-download", url])
+                try:
+                    info = await run(clean_cmd)
+                except Exception:
+                    logger.exception("yt-dlp metadata extraction failed on controlled retry")
+                    info = {"id": video_id, "title": "YouTube Video", "formats": []}
+            self._info_cache[video_id] = info
+            logger.info("yt-dlp metadata ready for %s (Deno available: %s)", video_id, has_deno)
+            return info
+        finally:
+            self._cleanup_cookies()
 
     async def get_stream_url(self, url: str, quality: str = "best[acodec!=none][vcodec!=none]") -> str:
-        """Get direct stream URL. Try Invidious FIRST (fast), then yt-dlp as fallback."""
+        """Return one muxed A/V URL; separate tracks are handled by get_playback_source."""
         video_id = self._extract_video_id(url)
-        
-        # Check stream URL cache first
         cache_key = f"{video_id}:{quality}"
-        if cache_key in self._stream_url_cache:
-            logger.info("Using cached stream URL for %s", video_id)
-            return self._stream_url_cache[cache_key]
-        
-        # Try Invidious FIRST (fast, no yt-dlp subprocess)
-        logger.info("Trying Invidious for stream URL: %s", video_id)
-        stream_url = await self._get_invidious_stream_url(video_id)
-        if stream_url:
-            self._stream_url_cache[cache_key] = stream_url
-            self._cleanup_cookies()
-            return stream_url
-        
-        # Fallback to yt-dlp with limited attempts
-        logger.info("Invidious failed, trying yt-dlp for stream URL...")
-        
-        # Check Deno availability for SABR experiment
-        has_deno = await self._check_deno()
-        
-        # Let the installed yt-dlp version select its maintained default
-        # YouTube player clients instead of pinning this code to legacy clients.
-        player_clients = ["default"]
-        logger.info("Using yt-dlp default YouTube player-client selection (Deno available: %s)", has_deno)
-        
-        # Try the requested quality once. If unavailable, the auto-format
-        # fallback below lets the current yt-dlp release choose. Historical
-        # hard-coded itag combinations become stale and multiply slow retries.
-        formats = [quality]
+        cached = self._stream_url_cache.get(cache_key)
+        if cached:
+            return cached
 
-        # Track if cookies are invalid to avoid retrying with them (instance variable)
-        # self._cookies_invalidated is reserved for an explicitly malformed cookie file
-        
-        # Try with cookies first, then without cookies
-        for use_cookies in [True, False]:
-            if not use_cookies:
-                logger.info("Trying stream URL without cookies...")
-            
-            # If cookies were invalidated in previous iteration, skip cookie attempt entirely
-            if use_cookies and self._cookies_invalidated:
-                logger.info("Cookies invalidated, skipping cookie attempt")
-                continue
-            
-            for player_client in player_clients:
-                # If cookies invalidated during this client's formats, break to next client (or no-cookie attempt)
-                if self._cookies_invalidated and use_cookies:
-                    break
-                    
-                for fmt in formats:
-                    cmd, env = self._get_base_cmd()
-                    
-                    # Remove cookies if not using them OR if cookies are invalid
-                    if not use_cookies or self._cookies_invalidated:
-                        try:
-                            idx = cmd.index("--cookies")
-                            cmd.pop(idx)
-                            cmd.pop(idx)
-                            logger.debug("Removed --cookies from cmd (use_cookies=%s, invalidated=%s)", use_cookies, self._cookies_invalidated)
-                        except ValueError:
-                            pass
-                    
-                    logger.debug("Trying format: %s, client: %s, cookies: %s, invalidated: %s", fmt, player_client, use_cookies, self._cookies_invalidated)
-                    
-                    if player_client == "default":
-                        try:
-                            idx = cmd.index("--extractor-args")
-                            cmd.pop(idx)
-                            cmd.pop(idx)
-                        except ValueError:
-                            pass
-                    else:
-                        try:
-                            idx = cmd.index("--extractor-args")
-                            cmd[idx+1] = f"youtube:player_client={player_client}"
-                        except ValueError:
-                            cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
-                    
-                    cmd.extend(["-g", "-f", fmt, url])
-                    
-                    try:
-                        proc = await asyncio.create_subprocess_exec(
-                            *cmd,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,                            env=env
-                        )
-                        try:
-                            # Reduced timeout from 60s to 30s for faster fallback
-                            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
-                        except asyncio.TimeoutError:
-                            proc.kill()
-                            await proc.communicate()
-                            logger.warning("Format %s (client: %s, cookies: %s) timeout", fmt, player_client, use_cookies)
-                            continue
-                        
-                        if proc.returncode == 0:
-                            urls = [line.strip() for line in stdout.decode().splitlines() if line.strip()]
-                            if len(urls) == 1:
-                                logger.info("Got single-file A/V stream URL with format: %s (player_client: %s, cookies: %s)", fmt, player_client, use_cookies)
-                                self._stream_url_cache[cache_key] = urls[0]
-                                self._cleanup_cookies()
-                                return urls[0]
-                            if len(urls) > 1:
-                                logger.warning(
-                                    "yt-dlp returned %d separate media URLs for format %s; refusing to stream only the first track",
-                                    len(urls), fmt
-                                )
-                        
-                        stderr_str = stderr.decode()[:300]
-                        logger.warning("Format %s (client: %s, cookies: %s) failed: %s", fmt, player_client, use_cookies, stderr_str)
-                        
-                        # Detect invalid cookies - stop using them
-                        # NOTE: "requested format is not available" is a FORMAT issue, not a cookie issue
-                        if "skipping cookie file entry due to invalid length" in stderr_str.lower():
-                            self._cookies_invalidated = True
-                            # Clear cookie content so _prepare_cookies returns None for future attempts
-                            self.cookie_content = None
-                            # Also invalidate cookie file path so it won't be used again
-                            self.cookie_file = None
-                            # Clear stream URL cache since cookies changed
-                            self._stream_url_cache.clear()
-                            self._cleanup_cookies()
-                            logger.warning("Cookies appear invalid (bot detection or format error), cleared cookies and will skip cookie attempts")
-                            # Break out of format loop immediately - cookies are invalid
-                            break
-                        
-                        # If "no longer supported" or "video unavailable" error, try next client immediately
-                        if ("no longer supported" in stderr_str.lower() 
-                            or "video is unavailable" in stderr_str.lower()
-                            or "no longer supported in this application or device" in stderr_str.lower()):
-                            break  # break format loop, try next client
-                        
-                        # If format not available, try next format
-                        if "requested format is not available" in stderr_str.lower():
-                            continue
-                        
-                    except Exception as e:
-                        logger.warning("Format %s (client: %s, cookies: %s) exception: %s", fmt, player_client, use_cookies, e)
-                
-                # After format loop: if cookies were invalidated, break player_client loop too
-                # This ensures we don't continue trying other clients with invalid cookies
-                if self._cookies_invalidated and use_cookies:
-                    logger.info("Cookies invalidated, breaking out of player_client loop")
-                    break
-        
-        # Last resort: try without any explicit format (let yt-dlp pick best available)
-        # This handles SABR-only videos when Deno is not available
-        logger.info(">>> AUTO-FORMAT FALLBACK: All explicit formats failed, trying without format specification (let yt-dlp auto-select)...")
+        info = await self.get_video_info(url)
+        formats = [
+            f for f in info.get("formats", [])
+            if f.get("url") and f.get("vcodec") not in (None, "none")
+            and f.get("acodec") not in (None, "none")
+        ]
+        if formats:
+            formats.sort(key=lambda f: (
+                f.get("height") or 0, f.get("tbr") or 0,
+                f.get("filesize") or f.get("filesize_approx") or 0
+            ), reverse=True)
+            selected = formats[0]
+            self._stream_url_cache[cache_key] = selected["url"]
+            return selected["url"]
+
+        # Metadata may omit signed URLs. Ask yt-dlp once for the muxed selector.
+        cmd, env = self._get_base_cmd()
+        cmd.extend(["-g", "-f", quality, url])
         try:
-            for player_client in player_clients:
-                for use_cookies in [True, False]:
-                    if not use_cookies:
-                        logger.info("Trying auto-format without cookies...")
-                    
-                    # If cookies were invalidated, skip cookie attempt
-                    if use_cookies and self._cookies_invalidated:
-                        logger.info("Cookies invalidated, skipping cookie attempt")
-                        continue
-                    
-                    cmd, env = self._get_base_cmd()
-                
-                    # Remove cookies if not using them OR if cookies are invalid
-                    if not use_cookies or self._cookies_invalidated:
-                        try:
-                            idx = cmd.index("--cookies")
-                            cmd.pop(idx)
-                            cmd.pop(idx)
-                        except ValueError:
-                            pass
-                    
-                    if player_client == "default":
-                        try:
-                            idx = cmd.index("--extractor-args")
-                            cmd.pop(idx)
-                            cmd.pop(idx)
-                        except ValueError:
-                            pass
-                    else:
-                        try:
-                            idx = cmd.index("--extractor-args")
-                            cmd[idx+1] = f"youtube:player_client={player_client}"
-                        except ValueError:
-                            cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
-                    
-                    # Require a single muxed file containing both audio and video.
-                    # Do not let yt-dlp select separate DASH tracks: this proxy
-                    # serves one byte-addressable URL and cannot mux two URLs.
-                    cmd.extend(["-g", "-f", "best[acodec!=none][vcodec!=none]", url])
-                    
-                    try:
-                        proc = await asyncio.create_subprocess_exec(
-                            *cmd,
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
-                            env=env
-                        )
-                        try:
-                            # Reduced timeout from 60s to 30s for faster fallback
-                            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
-                        except asyncio.TimeoutError:
-                            proc.kill()
-                            await proc.communicate()
-                            logger.warning("Auto-format (client: %s, cookies: %s) timeout", player_client, use_cookies)
-                            continue
-                        
-                        if proc.returncode == 0:
-                            urls = [line.strip() for line in stdout.decode().splitlines() if line.strip()]
-                            if len(urls) == 1:
-                                logger.info("Got single-file A/V stream URL with safe fallback format (player_client: %s, cookies: %s)", player_client, use_cookies)
-                                self._stream_url_cache[cache_key] = urls[0]
-                                self._cleanup_cookies()
-                                return urls[0]
-                            if len(urls) > 1:
-                                logger.warning(
-                                    "yt-dlp returned %d separate media URLs in safe fallback; refusing video-only playback",
-                                    len(urls)
-                                )
-                        
-                        stderr_str = stderr.decode()[:300]
-                        logger.warning("Auto-format (client: %s, cookies: %s) failed: %s", player_client, use_cookies, stderr_str)
-                        
-                        # Detect invalid cookies
-                        if "skipping cookie file entry due to invalid length" in stderr_str.lower():
-                            self._cookies_invalidated = True
-                            self.cookie_content = None
-                            self.cookie_file = None
-                            # Clear stream URL cache since cookies changed
-                            self._stream_url_cache.clear()
-                            self._cleanup_cookies()
-                            logger.warning("Cookies appear invalid, cleared cookies")
-                    
-                    except Exception as e:
-                        logger.warning("Auto-format (client: %s, cookies: %s) exception: %s", player_client, use_cookies, e)
-                
-                # After use_cookies loop: if cookies were invalidated, break player_client loop too
-                if self._cookies_invalidated and use_cookies:
-                    logger.info("Cookies invalidated, breaking out of player_client loop (auto-format)")
-                    break
-        
-        except Exception as e:
-            logger.error("Auto-format fallback failed with exception: %s", e)
-        
-        self._cleanup_cookies()
-        # Provide more context about the failure
-        error_msg = f"All stream URL attempts failed for {video_id}. "
-        if self._cookies_invalidated:
-            error_msg += "The cookie file was rejected as malformed. "
-        error_msg += "Tried Invidious (if configured) and yt-dlp with its default YouTube client selection. "
-        error_msg += "Check cookie validity, current yt-dlp/Deno versions, and whether YouTube allows extraction from this server IP."
-        logger.error(error_msg)
-        raise Exception(error_msg)
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, env=env
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+            urls = [line.strip() for line in out.decode().splitlines() if line.strip()]
+            if proc.returncode == 0 and len(urls) == 1:
+                self._stream_url_cache[cache_key] = urls[0]
+                return urls[0]
+            if len(urls) > 1:
+                logger.info("yt-dlp selected separate tracks; FFmpeg muxing will be used")
+            else:
+                logger.warning("No muxed stream URL for %s: %s", video_id, err.decode(errors="replace")[-500:])
+        except Exception as exc:
+            logger.warning("Muxed URL extraction failed for %s: %s", video_id, exc)
+        finally:
+            self._cleanup_cookies()
+        return None
 
+    async def get_playback_source(self, url: str) -> dict:
+        """Resolve a browser-playable muxed URL or a cached FFmpeg-muxed file."""
+        import tempfile
+        import time
+
+        video_id = self._extract_video_id(url)
+        cache_dir = os.getenv("YOUTUBE_MEDIA_CACHE_DIR", "/tmp/youtube-media-cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        ttl = max(300, int(os.getenv("YOUTUBE_MEDIA_CACHE_TTL", "21600")))
+        ext_candidates = [".mp4", ".webm", ".mkv"]
+        for ext in ext_candidates:
+            path = os.path.join(cache_dir, video_id + ext)
+            try:
+                if os.path.isfile(path) and time.time() - os.path.getmtime(path) < ttl and os.path.getsize(path) > 0:
+                    return {"kind": "file", "path": path}
+            except OSError:
+                pass
+
+        # Serialize concurrent requests for the same video so a single FFmpeg
+        # job populates the cache and all range requests reuse its final output.
+        locks = getattr(self, "_merge_locks", None)
+        if locks is None:
+            self._merge_locks = {}
+            locks = self._merge_locks
+        lock = locks.setdefault(video_id, asyncio.Lock())
+        async with lock:
+            for ext in ext_candidates:
+                path = os.path.join(cache_dir, video_id + ext)
+                try:
+                    if os.path.isfile(path) and time.time() - os.path.getmtime(path) < ttl and os.path.getsize(path) > 0:
+                        return {"kind": "file", "path": path}
+                except OSError:
+                    pass
+
+            info = await self.get_video_info(url)
+            formats = info.get("formats", [])
+            muxed = [
+                f for f in formats if f.get("url")
+                and f.get("vcodec") not in (None, "none")
+                and f.get("acodec") not in (None, "none")
+            ]
+            if muxed:
+                muxed.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+                key = f"{video_id}:best[acodec!=none][vcodec!=none]"
+                self._stream_url_cache[key] = muxed[0]["url"]
+                return {"kind": "url", "url": muxed[0]["url"]}
+
+            video_formats = [
+                f for f in formats if f.get("url")
+                and f.get("vcodec") not in (None, "none")
+                and f.get("acodec") == "none"
+            ]
+            audio_formats = [
+                f for f in formats if f.get("url")
+                and f.get("acodec") not in (None, "none")
+                and f.get("vcodec") == "none"
+            ]
+            if not video_formats or not audio_formats:
+                raise RuntimeError("YouTube did not provide usable muxed or separate audio/video formats")
+
+            video_formats.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+            audio_formats.sort(key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0), reverse=True)
+            video_fmt, audio_fmt = video_formats[0], audio_formats[0]
+            vcodec = (video_fmt.get("vcodec") or "").lower()
+            acodec = (audio_fmt.get("acodec") or "").lower()
+            if ("avc" in vcodec or "h264" in vcodec) and ("mp4a" in acodec or "aac" in acodec):
+                ext = ".mp4"
+            elif any(x in vcodec for x in ("vp8", "vp9", "av01")) and any(x in acodec for x in ("opus", "vorbis")):
+                ext = ".webm"
+            else:
+                ext = ".mkv"
+
+            final_path = os.path.join(cache_dir, video_id + ext)
+            fd, temp_path = tempfile.mkstemp(prefix=video_id + "-", suffix=ext + ".part", dir=cache_dir)
+            os.close(fd)
+            if not await self._check_ffmpeg():
+                os.unlink(temp_path)
+                raise RuntimeError("FFmpeg is required to combine YouTube audio and video streams")
+
+            headers = (
+                "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36\r\n"
+                "Referer: https://www.youtube.com/\r\n"
+            )
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-headers", headers, "-i", video_fmt["url"],
+                "-headers", headers, "-i", audio_fmt["url"],
+                "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+            ]
+            if ext == ".mp4":
+                cmd.extend(["-movflags", "+faststart"])
+            cmd.extend(["-f", {".mp4": "mp4", ".webm": "webm", ".mkv": "matroska"}[ext], temp_path])
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                )
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=900)
+                if proc.returncode != 0 or not os.path.isfile(temp_path) or os.path.getsize(temp_path) == 0:
+                    raise RuntimeError(err.decode(errors="replace")[-1500:] or "FFmpeg mux failed")
+                os.replace(temp_path, final_path)
+                logger.info("Created cached A/V output for %s (%s bytes)", video_id, os.path.getsize(final_path))
+                return {"kind": "file", "path": final_path}
+            except Exception:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+                raise
+            finally:
+                # Bound in-memory lock bookkeeping.
+                if len(self._merge_locks) > 100:
+                    self._merge_locks.pop(next(iter(self._merge_locks)))
     async def stream_video(
         self,
         url: str,
