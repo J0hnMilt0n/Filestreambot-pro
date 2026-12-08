@@ -150,6 +150,10 @@ def youtube_dual_track_fallback_response(video_id: str):
         headers={
             "X-YouTube-Fallback": "dual-track",
             "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Range, If-Range, Content-Type",
+            "Access-Control-Expose-Headers": "X-YouTube-Fallback",
         }
     )
 
