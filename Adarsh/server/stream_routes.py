@@ -671,8 +671,18 @@ async def youtube_track_stream(request):
                                 await response.write(chunk)
                         await response.write_eof()
                         return response
-                except (ConnectionResetError, asyncio.CancelledError):
+                except asyncio.CancelledError:
                     raise
+                except (ConnectionResetError, ClientConnectionError):
+                    # Browser media elements routinely abort superseded Range
+                    # requests during seek/rebuffer. Do not retry these requests:
+                    # the client no longer wants this byte range.
+                    logger.info(
+                        "YouTube %s track client/upstream connection closed for %s",
+                        track, video_id
+                    )
+                    return web.Response(status=499)
+
                 except Exception:
                     if attempt:
                         raise
@@ -682,8 +692,23 @@ async def youtube_track_stream(request):
                     )
 
     except asyncio.CancelledError:
+        logger.debug("YouTube %s track request cancelled for %s", track, video_id)
         raise
+    except (ConnectionResetError, ClientConnectionError):
+        # aiohttp closes the upstream response/session as the context managers
+        # unwind. The browser has disconnected, so there is nothing to reply to.
+        logger.info(
+            "YouTube %s track browser disconnected for %s; upstream request closed",
+            track, video_id
+        )
+        return web.Response(status=499)
     except Exception as exc:
+        if request.transport is None or request.transport.is_closing():
+            logger.info(
+                "YouTube %s track request ended after client disconnect for %s",
+                track, video_id
+            )
+            return web.Response(status=499)
         logger.exception("YouTube %s track proxy error for %s", track, video_id)
         return web.Response(
             text=f"YouTube track proxy failed: {type(exc).__name__}: {exc}",
