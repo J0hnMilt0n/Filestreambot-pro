@@ -563,7 +563,7 @@ class YouTubeStreamer:
             await asyncio.gather(progress_task, stderr_task, return_exceptions=True)
             raise
 
-        error_text = "\\n".join(stderr_tail)
+        error_text = "\n".join(stderr_tail)
         if proc.returncode == 0:
             logger.info("FFmpeg A/V merge process completed successfully for %s", video_id)
         else:
@@ -774,8 +774,7 @@ class YouTubeStreamer:
                 logger.info("Created cached A/V output for %s (%s bytes)", video_id, os.path.getsize(final_path))
                 return {"kind": "file", "path": final_path}
             except asyncio.TimeoutError:
-                proc.kill()
-                await proc.communicate()
+                # _run_ffmpeg owns and terminates its subprocess on timeout.
                 try:
                     os.unlink(temp_path)
                 except OSError:
