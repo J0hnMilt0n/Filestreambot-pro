@@ -12,6 +12,46 @@ import aiohttp
 logger = logging.getLogger(__name__)
 
 
+def load_aiohttp_cookie_jar(cookie_path):
+    """Convert a Netscape/Mozilla cookie file into aiohttp's native jar."""
+    if not cookie_path:
+        return None
+
+    import http.cookiejar
+    from email.utils import formatdate
+    from http.cookies import SimpleCookie
+    from yarl import URL
+
+    source_jar = http.cookiejar.MozillaCookieJar(cookie_path)
+    source_jar.load(ignore_discard=True, ignore_expires=True)
+
+    aiohttp_jar = aiohttp.CookieJar()
+    for cookie in source_jar:
+        morsels = SimpleCookie()
+        morsels[cookie.name] = cookie.value
+        morsel = morsels[cookie.name]
+
+        if cookie.domain_specified and cookie.domain:
+            morsel["domain"] = cookie.domain
+        if cookie.path_specified and cookie.path:
+            morsel["path"] = cookie.path
+        if cookie.secure:
+            morsel["secure"] = True
+        if cookie.expires is not None:
+            morsel["expires"] = formatdate(cookie.expires, usegmt=True)
+        if cookie.has_nonstandard_attr("HttpOnly"):
+            morsel["httponly"] = True
+
+        host = (cookie.domain or "www.youtube.com").lstrip(".")
+        scheme = "https" if cookie.secure else "http"
+        response_url = URL(f"{scheme}://{host}{cookie.path or '/'}")
+        aiohttp_jar.update_cookies(morsels, response_url=response_url)
+
+    return aiohttp_jar
+
+
+
+
 class YouTubeStreamer:
     """Stream YouTube videos using yt-dlp with Invidious fallback."""
 
@@ -297,8 +337,7 @@ class YouTubeStreamer:
         invidious_instances = [
             # "https://yewtu.be",
             # "https://invidious.tiekoetter.com",
-        ]
-        
+        ]        
         for instance in invidious_instances:
             try:
                 invidious_url = f"{instance}/api/v1/videos/{video_id}"
@@ -597,8 +636,7 @@ class YouTubeStreamer:
                         proc = await asyncio.create_subprocess_exec(
                             *cmd,
                             stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
-                            env=env
+                            stderr=asyncio.subprocess.PIPE,                            env=env
                         )
                         try:
                             # Reduced timeout from 60s to 30s for faster fallback
@@ -789,11 +827,7 @@ class YouTubeStreamer:
             
             # Prepare cookies for the streaming request
             cookie_path = self._prepare_cookies()
-            cookie_jar = None
-            if cookie_path:
-                import http.cookiejar
-                cookie_jar = http.cookiejar.MozillaCookieJar(cookie_path)
-                cookie_jar.load(ignore_discard=True, ignore_expires=True)
+            cookie_jar = load_aiohttp_cookie_jar(cookie_path)
             
             timeout = aiohttp.ClientTimeout(total=300, connect=30, sock_read=30)
             
