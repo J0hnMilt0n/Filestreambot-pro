@@ -158,24 +158,10 @@ async def media_streamer(request):
             or request.match_info.get("file_id")
         )
 
-        # Check for YouTube ID in query parameter (fallback).
+        # Optional YouTube fallback ID. Keep the requested /watch/{message_id}/{filename}
+        # URL intact; only use this source if the Telegram file cannot be resolved.
+        # Do not redirect this media route to the standalone /youtube player page.
         youtube_id_param = request.query.get("id")
-
-        # /watch/youtube?id=... is a player-page alias, not a single media file.
-        # Redirect navigations to the synchronized dual-track player before
-        # attempting to parse the path segment as a Telegram message ID.
-        if youtube_id_param and is_youtube_url(youtube_id_param):
-            youtube_id = extract_youtube_id(youtube_id_param)
-            if (
-                "text/html" in request.headers.get("Accept", "")
-                or request.headers.get("Sec-Fetch-Mode") == "navigate"
-            ):
-                return web.HTTPFound(f"/youtube/{youtube_id}")
-            return web.Response(
-                text=f"Use /youtube/{youtube_id} for synchronized YouTube playback.",
-                status=400,
-                headers={"Cache-Control": "no-store"}
-            )
 
         # Support custom start time via ?start=seconds query parameter
         start_seconds = request.query.get("start")
