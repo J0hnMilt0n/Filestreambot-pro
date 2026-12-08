@@ -138,6 +138,22 @@ def extract_youtube_id(text: str) -> str:
     return text
 
 
+def youtube_dual_track_fallback_response(video_id: str):
+    """Tell the numeric player to switch to the browser-synchronized YouTube tracks."""
+    logger.info(
+        "Telegram media unavailable for file fallback; switching player to YouTube dual tracks %s",
+        video_id
+    )
+    return web.Response(
+        text="Telegram media is unavailable; switch to the YouTube audio/video tracks.",
+        status=404,
+        headers={
+            "X-YouTube-Fallback": "dual-track",
+            "Cache-Control": "no-store",
+        }
+    )
+
+
 async def media_streamer(request):
     """
     Stream a Telegram file using Telethon with YouTube fallback.
@@ -202,13 +218,7 @@ async def media_streamer(request):
             if youtube_id_param and is_youtube_url(youtube_id_param):
                 youtube_id = extract_youtube_id(youtube_id_param)
                 youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
-                logger.info(
-                    "No Telegram clients available for file %s; streaming YouTube fallback %s directly",
-                    file_id, youtube_id
-                )
-                return await stream_youtube_video(
-                    request, youtube_url, youtube_id, start_seconds=start_seconds
-                )
+                return youtube_dual_track_fallback_response(youtube_id)
             return web.Response(
                 text="Telegram clients are unavailable",
                 status=503
@@ -239,6 +249,10 @@ async def media_streamer(request):
                 work_loads.pop(idx, None)
         
         if not available_clients:
+            if youtube_id_param and is_youtube_url(youtube_id_param):
+                return youtube_dual_track_fallback_response(
+                    extract_youtube_id(youtube_id_param)
+                )
             if cooling_clients:
                 retry_after = min(cooling_clients.values())
                 logger.warning(
@@ -252,9 +266,9 @@ async def media_streamer(request):
                 )
             logger.warning("No Telethon clients available for streaming")
             if youtube_id_param and is_youtube_url(youtube_id_param):
-                youtube_id = extract_youtube_id(youtube_id_param)
-                youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
-                return await stream_youtube_video(request, youtube_url, youtube_id, start_seconds=start_seconds)
+                return youtube_dual_track_fallback_response(
+                    extract_youtube_id(youtube_id_param)
+                )
             return web.Response(
                 text="Telegram clients not ready, please retry in a moment",
                 status=503,
@@ -340,14 +354,8 @@ async def media_streamer(request):
 
         if file_properties is None:
             if youtube_id_param and is_youtube_url(youtube_id_param):
-                youtube_id = extract_youtube_id(youtube_id_param)
-                youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
-                logger.warning(
-                    "All Telegram clients failed for file %s; trying YouTube fallback",
-                    file_id
-                )
-                return await stream_youtube_video(
-                    request, youtube_url, youtube_id, start_seconds=start_seconds
+                return youtube_dual_track_fallback_response(
+                    extract_youtube_id(youtube_id_param)
                 )
             if isinstance(last_client_error, FIleNotFound):
                 raise FIleNotFound
@@ -1077,12 +1085,9 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
 
 
 async def player_page(request):
-    """Serve the Telegram player and preserve YouTube IDs as watch-route fallbacks."""
+    """Serve Telegram media first, then fall back to synchronized YouTube tracks."""
     file_name = unquote(request.match_info.get("file_name", "")).replace("+", " ")
 
-    # For numeric Telegram message IDs, keep this player URL and pass any
-    # YouTube fallback query parameter through to /watch/{id}/{filename}.
-    # Do not redirect the page to the standalone /youtube/{video_id} player.
     raw_id = request.match_info.get("id", "")
     try:
         file_id = int(raw_id)
@@ -1091,11 +1096,19 @@ async def player_page(request):
             return web.HTTPFound(f"/youtube/{raw_id}?title={quote(file_name)}")
         return web.Response(text="Invalid file ID", status=400)
 
+    youtube_id_param = request.query.get("id")
+    youtube_id = (
+        extract_youtube_id(youtube_id_param)
+        if youtube_id_param and is_youtube_url(youtube_id_param)
+        else None
+    )
+    safe_youtube_id = json.dumps(youtube_id)
     safe_title = html.escape(file_name or f"Video {file_id}")
     media_url = f"/watch/{file_id}/{quote(file_name or f'file_{file_id}')}"
     if request.query_string:
         media_url += "?" + request.query_string
-    safe_media_url = html.escape(media_url, quote=True)
+    # JSON encoding keeps query separators intact inside the JavaScript string.
+    safe_media_url = json.dumps(media_url)
 
     page = f"""<!doctype html>
 <html lang="en">
@@ -1108,23 +1121,114 @@ async def player_page(request):
 *{{box-sizing:border-box}}body{{margin:0;background:#10141d;color:#f5f7fb;font:16px system-ui,sans-serif}}
 main{{max-width:1100px;margin:28px auto;padding:16px}}h1{{font-size:18px;font-weight:600;overflow-wrap:anywhere}}
 video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10px}}
-#status{{color:#aab4c5;font-size:13px;margin-top:10px}}
+audio{{display:none}}
+#status{{color:#aab4c5;font-size:13px;margin-top:10px;min-height:20px}}
 </style>
 </head>
 <body><main>
 <h1>{safe_title}</h1>
 <video id="video" controls playsinline preload="none"></video>
-<div id="status">Preparing playback and local range cache…</div>
+<audio id="audio" preload="metadata"></audio>
+<div id="status">Preparing Telegram playback and local range cache…</div>
 </main>
 <script>
 (() => {{
   const video = document.getElementById("video");
+  const audio = document.getElementById("audio");
   const status = document.getElementById("status");
-  const source = "{safe_media_url}";
+  const source = {safe_media_url};
   const sourceUrl = new URL(source, location.href).href;
+  const youtubeId = {safe_youtube_id};
+  let fallbackStarted = false;
+  let audioReady = false;
+  let syncTimer = null;
+
+  const syncAudioPosition = () => {{
+    if (!audioReady || !Number.isFinite(video.currentTime)) return;
+    let target = video.currentTime;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {{
+      target = Math.min(target, Math.max(0, audio.duration - 0.05));
+    }}
+    if (Math.abs(audio.currentTime - target) > 0.2) {{
+      try {{ audio.currentTime = target; }} catch (_) {{}}
+    }}
+  }};
+
+  const syncPlayback = async () => {{
+    if (video.paused || video.ended) {{
+      audio.pause();
+      return;
+    }}
+    if (!audioReady || !fallbackStarted) return;
+    audio.playbackRate = video.playbackRate;
+    audio.volume = video.volume;
+    audio.muted = video.muted;
+    syncAudioPosition();
+    try {{
+      await audio.play();
+    }} catch (error) {{
+      status.textContent = "Audio playback was blocked. Press play again to start both tracks.";
+      video.pause();
+    }}
+  }};
+
+  const startYoutubeFallback = () => {{
+    if (!youtubeId || fallbackStarted) return;
+    fallbackStarted = true;
+    status.textContent = "Telegram file unavailable. Starting direct YouTube audio/video streams…";
+    const base = "/youtube/" + encodeURIComponent(youtubeId) + "/";
+    video.pause();
+    audio.pause();
+    video.src = base + "video";
+    audio.src = base + "audio";
+    video.load();
+    audio.load();
+  }};
+
+  video.addEventListener("play", syncPlayback);
+  video.addEventListener("pause", () => audio.pause());
+  video.addEventListener("seeking", syncAudioPosition);
+  video.addEventListener("seeked", syncAudioPosition);
+  video.addEventListener("ratechange", () => {{
+    if (fallbackStarted) audio.playbackRate = video.playbackRate;
+  }});
+  video.addEventListener("volumechange", () => {{
+    if (!fallbackStarted) return;
+    audio.volume = video.volume;
+    audio.muted = video.muted;
+  }});
+  video.addEventListener("waiting", () => audio.pause());
+  video.addEventListener("playing", syncPlayback);
+  video.addEventListener("ended", () => audio.pause());
+  video.addEventListener("error", () => {{
+    if (!fallbackStarted && youtubeId) {{
+      startYoutubeFallback();
+    }} else if (fallbackStarted) {{
+      status.textContent = "YouTube video track failed. Refresh the page to resolve fresh stream URLs.";
+      audio.pause();
+    }} else {{
+      status.textContent = "Telegram media could not be loaded.";
+    }}
+  }});
+
+  audio.addEventListener("loadedmetadata", () => {{
+    audioReady = true;
+    syncAudioPosition();
+    if (fallbackStarted) {{
+      status.textContent = "Direct YouTube tracks loaded. Playback and seeking are synchronized.";
+      if (!video.paused) syncPlayback();
+    }}
+  }});
+  audio.addEventListener("error", () => {{
+    if (fallbackStarted) {{
+      status.textContent = "YouTube audio track failed. Refresh the page to resolve fresh stream URLs.";
+      video.pause();
+    }}
+  }});
+
   navigator.serviceWorker?.addEventListener("message", event => {{
     const data = event.data || {{}};
-    if (data.url !== sourceUrl) return;
+    if (data.url !== sourceUrl || fallbackStarted) return;
     const cachedMb = (data.cachedBytes / (1024 * 1024)).toFixed(1);
     const totalMb = (data.total / (1024 * 1024)).toFixed(1);
     if (data.type === "CACHE_PROGRESS") {{
@@ -1135,27 +1239,43 @@ video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10
       status.textContent = "Cache paused at " + cachedMb + " / " + totalMb + " MB. Keep this page open; playback or another seek will resume caching.";
     }}
   }});
+
+  syncTimer = window.setInterval(() => {{
+    if (!fallbackStarted || video.paused || video.ended || !audioReady) return;
+    audio.playbackRate = video.playbackRate;
+    if (Math.abs(audio.currentTime - video.currentTime) > 0.35) {{
+      syncAudioPosition();
+    }}
+    if (audio.paused && !video.paused) syncPlayback();
+  }}, 500);
+
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {{}});
-  const start = () => {{
+  const startTelegramPlayback = () => {{
     video.src = source;
-    status.textContent = "Playback started. The complete video will be cached locally in the background.";
+    status.textContent = "Trying Telegram playback first…";
   }};
   if (!("serviceWorker" in navigator) || !("indexedDB" in window)) {{
-    status.textContent = "Browser caching is unavailable; streaming directly.";
-    start();
-    return;
+    status.textContent = "Browser range caching is unavailable; trying Telegram playback directly.";
+    startTelegramPlayback();
+  }} else {{
+    navigator.serviceWorker.register("/sw.js", {{scope:"/"}})
+      .then(() => navigator.serviceWorker.ready)
+      .then(() => {{
+        if (navigator.serviceWorker.controller) startTelegramPlayback();
+        else navigator.serviceWorker.addEventListener("controllerchange", startTelegramPlayback, {{once:true}});
+      }})
+      .catch(error => {{
+        console.warn("Range cache registration failed", error);
+        status.textContent = "Local range cache unavailable; trying Telegram playback directly.";
+        startTelegramPlayback();
+      }});
   }}
-  navigator.serviceWorker.register("/sw.js", {{scope:"/"}})
-    .then(() => navigator.serviceWorker.ready)
-    .then(() => {{
-      if (navigator.serviceWorker.controller) start();
-      else navigator.serviceWorker.addEventListener("controllerchange", start, {{once:true}});
-    }})
-    .catch(error => {{
-      console.warn("Range cache registration failed", error);
-      status.textContent = "Streaming directly; local cache could not be enabled.";
-      start();
-    }});
+
+  window.addEventListener("pagehide", () => {{
+    if (syncTimer !== null) window.clearInterval(syncTimer);
+    audio.pause();
+    video.pause();
+  }});
 }})();
 </script>
 </body></html>"""
