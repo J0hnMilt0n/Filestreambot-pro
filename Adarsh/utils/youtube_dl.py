@@ -83,6 +83,8 @@ class YouTubeStreamer:
         # Configured Webshare proxy cooldowns. Proxy URLs stay in environment
         # variables and are never written to application logs.
         self._youtube_proxy_cooldowns: Dict[str, float] = {}
+        # The proxy used by the current async task to resolve signed media URLs.
+        self._task_proxy_urls: Dict[Any, Optional[str]] = {}
         # Track Invidious failures to skip if consistently failing
         self._invidious_failures = 0
         self._invidious_skip_threshold = 3  # Skip Invidious after 3 consecutive failures
@@ -310,6 +312,12 @@ class YouTubeStreamer:
                 stderr = error_text.encode(errors="replace")
 
             if return_code == 0 and stdout.strip():
+                task = asyncio.current_task()
+                if task is not None:
+                    # Signed googlevideo URLs can be tied to the egress IP that
+                    # generated them. Keep this route attached to this task so
+                    # get_video_info can pass it along with the extracted URLs.
+                    self._task_proxy_urls[task] = proxy_url
                 if env_name:
                     self._youtube_proxy_cooldowns.pop(env_name, None)
                     logger.info("YouTube extraction succeeded via %s", env_name)
@@ -528,7 +536,11 @@ class YouTubeStreamer:
             out, err, return_code = await self._run_ytdlp(command, env, timeout=60)
             if return_code != 0 or not out.strip():
                 raise RuntimeError(err.decode(errors="replace")[-1200:] or "yt-dlp returned no metadata")
-            return json.loads(out.decode())
+            info = json.loads(out.decode())
+            task = asyncio.current_task()
+            if task is not None:
+                info["_proxy_url"] = self._task_proxy_urls.pop(task, None)
+            return info
 
         try:
             try:
@@ -731,6 +743,9 @@ class YouTubeStreamer:
             result = {
                 "video_url": video_url,
                 "audio_url": audio_url,
+                # Use the same egress proxy for media requests as extraction;
+                # YouTube signed URLs may be rejected from a different IP.
+                "proxy_url": info.get("_proxy_url"),
                 "title": info.get("title") or "YouTube Video",
                 "duration": info.get("duration"),
                 "video_mime": "video/mp4" if video_fmt.get("ext") == "mp4" else "video/webm",
