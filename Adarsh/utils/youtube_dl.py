@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import copy
 import hashlib
 import logging
 import os
@@ -12,6 +11,43 @@ from typing import Optional, AsyncGenerator, Dict, Any
 import aiohttp
 
 logger = logging.getLogger(__name__)
+
+
+def copy_aiohttp_cookie_jar(source_jar):
+    """Create a fresh aiohttp jar without sharing mutable request cookie state."""
+    if source_jar is None:
+        return None
+
+    from email.utils import formatdate
+    from http.cookies import SimpleCookie
+    from yarl import URL
+
+    target_jar = aiohttp.CookieJar()
+    for cookie in source_jar:
+        morsels = SimpleCookie()
+        morsels[cookie.key] = cookie.value
+        morsel = morsels[cookie.key]
+        domain = cookie["domain"]
+        path = cookie["path"]
+        if domain:
+            morsel["domain"] = domain
+        if path:
+            morsel["path"] = path
+        if cookie["secure"]:
+            morsel["secure"] = True
+        if cookie["expires"]:
+            morsel["expires"] = cookie["expires"]
+        if cookie["httponly"]:
+            morsel["httponly"] = True
+
+        host = (domain or "www.youtube.com").lstrip(".")
+        scheme = "https" if cookie["secure"] else "http"
+        target_jar.update_cookies(
+            morsels,
+            response_url=URL(f"{scheme}://{host}{path or '/'}"),
+        )
+
+    return target_jar
 
 
 def load_aiohttp_cookie_jar(cookie_path):
@@ -200,7 +236,7 @@ class YouTubeStreamer:
             self._cookies_invalidated,
         )
         if fingerprint == self._aiohttp_cookie_jar_fingerprint:
-            return copy.deepcopy(self._aiohttp_cookie_jar_cache)
+            return copy_aiohttp_cookie_jar(self._aiohttp_cookie_jar_cache)
 
         cookie_path = self._prepare_cookies()
         try:
@@ -210,7 +246,7 @@ class YouTubeStreamer:
 
         self._aiohttp_cookie_jar_cache = jar
         self._aiohttp_cookie_jar_fingerprint = fingerprint
-        return copy.deepcopy(jar)
+        return copy_aiohttp_cookie_jar(jar)
 
     def _cleanup_cookies(self):
         """Remove only the current async request's private cookie snapshot."""
