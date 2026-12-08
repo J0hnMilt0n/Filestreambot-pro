@@ -575,11 +575,13 @@ class YouTubeStreamer:
             audio_formats.sort(key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0), reverse=True)
             video_fmt, audio_fmt = video_formats[0], audio_formats[0]
             video_url, audio_url = video_fmt.get("url"), audio_fmt.get("url")
+            format_selector = None
+            if video_fmt.get("format_id") and audio_fmt.get("format_id"):
+                format_selector = f"{video_fmt['format_id']}+{audio_fmt['format_id']}"
             if not video_url or not audio_url:
                 # Resolve both selected DASH tracks in one yt-dlp invocation.
-                if not video_fmt.get("format_id") or not audio_fmt.get("format_id"):
+                if not format_selector:
                     raise RuntimeError("yt-dlp metadata omitted the selected audio/video format IDs")
-                format_selector = f"{video_fmt['format_id']}+{audio_fmt['format_id']}"
                 resolve_cmd, resolve_env = self._get_base_cmd()
                 resolve_cmd.extend(["-g", "-f", format_selector, url])
                 try:
@@ -635,7 +637,7 @@ class YouTubeStreamer:
                 if proc.returncode != 0:
                     error_text = err.decode(errors="replace")
                     expired_markers = ("403", "forbidden", "expired", "410 gone")
-                    if any(marker in error_text.lower() for marker in expired_markers):
+                    if format_selector and any(marker in error_text.lower() for marker in expired_markers):
                         # A signed DASH URL may expire between metadata extraction
                         # and FFmpeg opening it. Refresh both tracks once.
                         logger.warning("FFmpeg received an expired media URL; refreshing both tracks once")
