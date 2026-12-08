@@ -632,8 +632,36 @@ class YouTubeStreamer:
                     *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
                 )
                 _, err = await asyncio.wait_for(proc.communicate(), timeout=900)
-                if proc.returncode != 0 or not os.path.isfile(temp_path) or os.path.getsize(temp_path) == 0:
-                    raise RuntimeError(err.decode(errors="replace")[-1500:] or "FFmpeg mux failed")
+                if proc.returncode != 0:
+                    error_text = err.decode(errors="replace")
+                    expired_markers = ("403", "forbidden", "expired", "410 gone")
+                    if any(marker in error_text.lower() for marker in expired_markers):
+                        # A signed DASH URL may expire between metadata extraction
+                        # and FFmpeg opening it. Refresh both tracks once.
+                        logger.warning("FFmpeg received an expired media URL; refreshing both tracks once")
+                        refresh_cmd, refresh_env = self._get_base_cmd()
+                        refresh_cmd.extend(["-g", "-f", format_selector, url])
+                        refresh_proc = await asyncio.create_subprocess_exec(
+                            *refresh_cmd, stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE, env=refresh_env
+                        )
+                        fresh_out, fresh_err = await asyncio.wait_for(refresh_proc.communicate(), timeout=45)
+                        fresh_urls = [line.strip() for line in fresh_out.decode().splitlines() if line.strip()]
+                        self._cleanup_cookies()
+                        if refresh_proc.returncode != 0 or len(fresh_urls) != 2:
+                            raise RuntimeError(fresh_err.decode(errors="replace")[-1200:] or "Unable to refresh expired audio/video URLs")
+                        first_input = cmd.index("-i") + 1
+                        second_input = cmd.index("-i", first_input + 1) + 1
+                        cmd[first_input] = fresh_urls[0]
+                        cmd[second_input] = fresh_urls[1]
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                        )
+                        _, err = await asyncio.wait_for(proc.communicate(), timeout=900)
+                    if proc.returncode != 0:
+                        raise RuntimeError(err.decode(errors="replace")[-1500:] or "FFmpeg mux failed")
+                if not os.path.isfile(temp_path) or os.path.getsize(temp_path) == 0:
+                    raise RuntimeError("FFmpeg completed without producing a media file")
                 os.replace(temp_path, final_path)
                 logger.info("Created cached A/V output for %s (%s bytes)", video_id, os.path.getsize(final_path))
                 return {"kind": "file", "path": final_path}
