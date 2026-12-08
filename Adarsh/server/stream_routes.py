@@ -648,6 +648,9 @@ async def youtube_track_stream(request):
                         request.method,
                         upstream_url,
                         headers=upstream_headers,
+                        # Keep the media request on the same egress IP that
+                        # generated its signed URL during yt-dlp extraction.
+                        proxy=sources.get("proxy_url"),
                         allow_redirects=True
                     ) as upstream:
                         if upstream.status in (403, 410) and attempt == 0:
