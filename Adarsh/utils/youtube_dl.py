@@ -414,12 +414,14 @@ class YouTubeStreamer:
                 # One clean retry without cookies; don't repeat the same command
                 # for every format/client combination.
                 logger.warning("yt-dlp metadata extraction failed; retrying once without cookies: %s", first_error)
-                self._cookies_invalidated = True
-                self.cookie_content = None
-                self.cookie_file = None
-                self._cleanup_cookies()
-                clean_cmd, _ = self._get_base_cmd()
-                clean_cmd.extend(["--dump-single-json", "--no-warnings", "--no-playlist", "--skip-download", url])
+                # Remove only this invocation's cookie argument. A transient
+                # network/format failure must not permanently disable valid cookies.
+                clean_cmd = list(cmd)
+                try:
+                    cookie_index = clean_cmd.index("--cookies")
+                    del clean_cmd[cookie_index:cookie_index + 2]
+                except ValueError:
+                    pass
                 try:
                     info = await run(clean_cmd)
                 except Exception:
@@ -619,7 +621,7 @@ class YouTubeStreamer:
             }
             if start or end:
                 range_val = f"bytes={start}-"
-                if end:
+                if end is not None:
                     range_val += str(end)
                 headers["Range"] = range_val
             
@@ -636,11 +638,14 @@ class YouTubeStreamer:
                 cookie_jar=cookie_jar
             ) as session:
                 async with session.get(stream_url, headers=headers) as resp:
-                    if resp.status == 403:
-                        # Try to get a fresh URL (URLs expire)
-                        logger.warning("Got 403, stream URL may have expired, retrying...")
+                    if resp.status in (403, 410):
+                        # Signed YouTube URLs expire. Invalidate both metadata
+                        # and URL caches, then perform exactly one fresh extraction.
+                        logger.warning("Got %s; invalidating expired YouTube URL and retrying once", resp.status)
+                        video_id = self._extract_video_id(url)
+                        self._info_cache.pop(video_id, None)
+                        self._stream_url_cache.pop(f"{video_id}:{quality}", None)
                         self._cleanup_cookies()
-                        # Recursive retry once with fresh URL
                         stream_url = await self.get_stream_url(url, quality)
                         if not stream_url:
                             raise Exception("No stream URL found on retry")
