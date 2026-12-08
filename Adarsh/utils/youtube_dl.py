@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import logging
 import os
 import shlex
@@ -10,6 +11,42 @@ from typing import Optional, AsyncGenerator, Dict, Any
 import aiohttp
 
 logger = logging.getLogger(__name__)
+
+
+def copy_aiohttp_cookie_jar(source_jar):
+    """Create a fresh aiohttp jar without sharing mutable request cookie state."""
+    if source_jar is None:
+        return None
+
+    from http.cookies import SimpleCookie
+    from yarl import URL
+
+    target_jar = aiohttp.CookieJar()
+    for cookie in source_jar:
+        morsels = SimpleCookie()
+        morsels[cookie.key] = cookie.value
+        morsel = morsels[cookie.key]
+        domain = cookie["domain"]
+        path = cookie["path"]
+        if domain:
+            morsel["domain"] = domain
+        if path:
+            morsel["path"] = path
+        if cookie["secure"]:
+            morsel["secure"] = True
+        if cookie["expires"]:
+            morsel["expires"] = cookie["expires"]
+        if cookie["httponly"]:
+            morsel["httponly"] = True
+
+        host = (domain or "www.youtube.com").lstrip(".")
+        scheme = "https" if cookie["secure"] else "http"
+        target_jar.update_cookies(
+            morsels,
+            response_url=URL(f"{scheme}://{host}{path or '/'}"),
+        )
+
+    return target_jar
 
 
 def load_aiohttp_cookie_jar(cookie_path):
@@ -69,6 +106,10 @@ class YouTubeStreamer:
         # Isolated cookie snapshots keyed by asyncio task so concurrent
         # yt-dlp requests cannot share or delete one another's cookie file.
         self._cookie_temp_files: Dict[Any, str] = {}
+        # Cache the parsed aiohttp jar across byte-range requests. yt-dlp still
+        # receives a private per-task snapshot because it may rewrite its input.
+        self._aiohttp_cookie_jar_cache = None
+        self._aiohttp_cookie_jar_fingerprint = None
         # Cookie invalidation state (persists across method calls)
         self._cookies_invalidated = False
         # Cache for video info to avoid duplicate calls
@@ -170,6 +211,41 @@ class YouTubeStreamer:
 
         logger.info("No valid cookie source found, proceeding without cookies")
         return None
+
+    def get_aiohttp_cookie_jar(self):
+        """Return an isolated aiohttp cookie jar without snapshotting per Range request.
+
+        The source fingerprint invalidates the in-memory parsed jar if the cookie
+        environment or configured cookie file changes. yt-dlp continues to use
+        private task-local snapshots through _prepare_cookies().
+        """
+        file_state = None
+        if self.cookie_file:
+            try:
+                stat = os.stat(self.cookie_file)
+                file_state = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                pass
+
+        env_cookies = (self.cookie_content or "") + "\\0" + (os.getenv("YOUTUBE_COOKIES_B64") or "")
+        fingerprint = (
+            hashlib.sha256(env_cookies.encode("utf-8")).hexdigest(),
+            self.cookie_file,
+            file_state,
+            self._cookies_invalidated,
+        )
+        if fingerprint == self._aiohttp_cookie_jar_fingerprint:
+            return copy_aiohttp_cookie_jar(self._aiohttp_cookie_jar_cache)
+
+        cookie_path = self._prepare_cookies()
+        try:
+            jar = load_aiohttp_cookie_jar(cookie_path)
+        finally:
+            self._cleanup_cookies()
+
+        self._aiohttp_cookie_jar_cache = jar
+        self._aiohttp_cookie_jar_fingerprint = fingerprint
+        return copy_aiohttp_cookie_jar(jar)
 
     def _cleanup_cookies(self):
         """Remove only the current async request's private cookie snapshot."""
