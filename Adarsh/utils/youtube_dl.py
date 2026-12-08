@@ -18,7 +18,6 @@ def copy_aiohttp_cookie_jar(source_jar):
     if source_jar is None:
         return None
 
-    from email.utils import formatdate
     from http.cookies import SimpleCookie
     from yarl import URL
 
