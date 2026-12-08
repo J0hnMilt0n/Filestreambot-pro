@@ -80,6 +80,9 @@ class YouTubeStreamer:
         self._track_source_cache: Dict[str, Dict[str, Any]] = {}
         self._track_source_expiry: Dict[str, float] = {}
         self._track_source_locks: Dict[str, asyncio.Lock] = {}
+        # Configured Webshare proxy cooldowns. Proxy URLs stay in environment
+        # variables and are never written to application logs.
+        self._youtube_proxy_cooldowns: Dict[str, float] = {}
         # Track Invidious failures to skip if consistently failing
         self._invidious_failures = 0
         self._invidious_skip_threshold = 3  # Skip Invidious after 3 consecutive failures
@@ -200,6 +203,9 @@ class YouTubeStreamer:
             "--ignore-errors",
             "--extractor-retries", "3",
             "--socket-timeout", "30",
+            # Keep yt-dlp's EJS challenge solver components current. This matches
+            # the successful local test using the GitHub-hosted solver release.
+            "--remote-components", "ejs:github",
             # Let the installed yt-dlp release select its current supported
             # YouTube player clients. Hard-coding old clients breaks as YouTube
             # retires or changes player APIs.
@@ -217,6 +223,115 @@ class YouTubeStreamer:
             cmd.extend(["--cookies", cookie_path])
         
         return cmd, env
+
+    def _get_youtube_proxy_candidates(self):
+        """Return configured YouTube proxies, primary first, excluding cooldowns."""
+        from urllib.parse import urlsplit
+
+        configured = []
+        for env_name in ("YOUTUBE_PROXY_1", "YOUTUBE_PROXY_2"):
+            proxy_url = os.getenv(env_name, "").strip()
+            if not proxy_url:
+                continue
+            try:
+                parsed = urlsplit(proxy_url)
+                valid = (
+                    parsed.scheme.lower() in ("http", "https", "socks5", "socks5h")
+                    and bool(parsed.hostname)
+                    and parsed.port is not None
+                )
+            except ValueError:
+                valid = False
+
+            if not valid:
+                logger.warning("%s is not a valid proxy URL; skipping it", env_name)
+                continue
+            configured.append((env_name, proxy_url))
+
+        if not configured:
+            return []
+
+        now = asyncio.get_running_loop().time()
+        available = [
+            item for item in configured
+            if self._youtube_proxy_cooldowns.get(item[0], 0) <= now
+        ]
+        # If every proxy is cooling down, allow a fresh attempt rather than
+        # leaving YouTube extraction disabled.
+        return available or configured
+
+    @staticmethod
+    def _redact_proxy_credentials(value: str) -> str:
+        """Avoid leaking proxy usernames/passwords in yt-dlp error messages."""
+        import re
+        return re.sub(
+            r"(?i)(https?|socks5h?)://[^/@\s]+@",
+            lambda match: match.group(1) + "://***@",
+            value
+        )
+
+    async def _run_ytdlp(self, command, env, timeout: int = 60):
+        """Run yt-dlp through the configured proxy pool with one-by-one failover."""
+        proxies = self._get_youtube_proxy_candidates()
+        attempts = proxies if proxies else [(None, None)]
+        failures = []
+
+        for index, (env_name, proxy_url) in enumerate(attempts, start=1):
+            attempt_command = list(command)
+            if proxy_url:
+                # yt-dlp options must precede the trailing video URL.
+                insert_at = max(1, len(attempt_command) - 1)
+                attempt_command[insert_at:insert_at] = ["--proxy", proxy_url]
+
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *attempt_command,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env
+                )
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout
+                )
+                return_code = proc.returncode
+            except asyncio.TimeoutError:
+                if proc and proc.returncode is None:
+                    proc.kill()
+                    await proc.communicate()
+                error_text = "yt-dlp request timed out"
+                return_code = -1
+                stdout = b""
+                stderr = error_text.encode()
+            except Exception as exc:
+                error_text = str(exc)
+                return_code = -1
+                stdout = b""
+                stderr = error_text.encode(errors="replace")
+
+            if return_code == 0 and stdout.strip():
+                if env_name:
+                    self._youtube_proxy_cooldowns.pop(env_name, None)
+                    logger.info("YouTube extraction succeeded via %s", env_name)
+                return stdout, stderr, return_code
+
+            detail = stderr.decode(errors="replace")[-1200:] or "yt-dlp returned no output"
+            detail = self._redact_proxy_credentials(detail)
+            failures.append(f"{env_name or 'direct connection'}: {detail}")
+
+            if env_name:
+                self._youtube_proxy_cooldowns[env_name] = (
+                    asyncio.get_running_loop().time() + 300
+                )
+            if index < len(attempts):
+                logger.warning(
+                    "YouTube extraction attempt %s/%s failed; trying the next configured route",
+                    index, len(attempts)
+                )
+
+        raise RuntimeError(
+            "yt-dlp failed on all configured YouTube routes: " + " | ".join(failures)
+        )
 
     async def _check_ffmpeg(self) -> bool:
         """Check if ffmpeg is available."""
@@ -406,25 +521,12 @@ class YouTubeStreamer:
             self._info_cache_expiry.pop(video_id, None)
 
         has_deno = await self._check_deno()
-        env = os.environ.copy()
-        deno_path = "/root/.deno/bin"
-        if deno_path not in env.get("PATH", ""):
-            env["PATH"] = deno_path + ":" + env.get("PATH", "")
-        cmd, _ = self._get_base_cmd()
+        cmd, env = self._get_base_cmd()
         cmd.extend(["--dump-single-json", "--no-warnings", "--no-playlist", "--skip-download", url])
 
         async def run(command):
-            proc = await asyncio.create_subprocess_exec(
-                *command, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, env=env
-            )
-            try:
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=60)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.communicate()
-                raise RuntimeError("yt-dlp metadata extraction timed out")
-            if proc.returncode != 0 or not out.strip():
+            out, err, return_code = await self._run_ytdlp(command, env, timeout=60)
+            if return_code != 0 or not out.strip():
                 raise RuntimeError(err.decode(errors="replace")[-1200:] or "yt-dlp returned no metadata")
             return json.loads(out.decode())
 
@@ -505,13 +607,9 @@ class YouTubeStreamer:
         cmd, env = self._get_base_cmd()
         cmd.extend(["-g", "-f", quality, url])
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, env=env
-            )
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
+            out, err, return_code = await self._run_ytdlp(cmd, env, timeout=45)
             urls = [line.strip() for line in out.decode().splitlines() if line.strip()]
-            if proc.returncode == 0 and len(urls) == 1:
+            if return_code == 0 and len(urls) == 1:
                 self._stream_url_cache[cache_key] = urls[0]
                 return urls[0]
             if len(urls) > 1:
@@ -617,15 +715,11 @@ class YouTubeStreamer:
                 command, env = self._get_base_cmd()
                 command.extend(["-g", "-f", selector, url])
                 try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *command,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        env=env
+                    stdout, stderr, return_code = await self._run_ytdlp(
+                        command, env, timeout=45
                     )
-                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
                     resolved = [line.strip() for line in stdout.decode(errors="replace").splitlines() if line.strip()]
-                    if proc.returncode != 0 or len(resolved) != 2:
+                    if return_code != 0 or len(resolved) != 2:
                         raise RuntimeError(
                             stderr.decode(errors="replace")[-1200:]
                             or "yt-dlp did not return both DASH track URLs"
@@ -869,13 +963,11 @@ class YouTubeStreamer:
                 resolve_cmd, resolve_env = self._get_base_cmd()
                 resolve_cmd.extend(["-g", "-f", format_selector, url])
                 try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *resolve_cmd, stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE, env=resolve_env
+                    out, err, return_code = await self._run_ytdlp(
+                        resolve_cmd, resolve_env, timeout=45
                     )
-                    out, err = await asyncio.wait_for(proc.communicate(), timeout=45)
                     resolved = [line.strip() for line in out.decode().splitlines() if line.strip()]
-                    if proc.returncode == 0 and len(resolved) == 2:
+                    if return_code == 0 and len(resolved) == 2:
                         video_url, audio_url = resolved
                     else:
                         raise RuntimeError(err.decode(errors="replace")[-1000:] or "yt-dlp did not return two track URLs")
@@ -925,14 +1017,12 @@ class YouTubeStreamer:
                         logger.warning("FFmpeg received an expired media URL; refreshing both tracks once")
                         refresh_cmd, refresh_env = self._get_base_cmd()
                         refresh_cmd.extend(["-g", "-f", format_selector, url])
-                        refresh_proc = await asyncio.create_subprocess_exec(
-                            *refresh_cmd, stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE, env=refresh_env
+                        fresh_out, fresh_err, refresh_return_code = await self._run_ytdlp(
+                            refresh_cmd, refresh_env, timeout=45
                         )
-                        fresh_out, fresh_err = await asyncio.wait_for(refresh_proc.communicate(), timeout=45)
                         fresh_urls = [line.strip() for line in fresh_out.decode().splitlines() if line.strip()]
                         self._cleanup_cookies()
-                        if refresh_proc.returncode != 0 or len(fresh_urls) != 2:
+                        if refresh_return_code != 0 or len(fresh_urls) != 2:
                             raise RuntimeError(fresh_err.decode(errors="replace")[-1200:] or "Unable to refresh expired audio/video URLs")
                         first_input = cmd.index("-i") + 1
                         second_input = cmd.index("-i", first_input + 1) + 1

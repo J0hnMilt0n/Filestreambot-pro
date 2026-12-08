@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Deno (required for YouTube extraction)
-RUN curl -fsSL https://deno.land/install.sh | sh -s v2.3.0
+RUN curl -fsSL https://deno.land/install.sh | sh -s v2.9.8
 ENV PATH="/root/.deno/bin:${PATH}"
 
 # Verify installations
