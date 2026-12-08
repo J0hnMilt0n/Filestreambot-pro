@@ -609,17 +609,28 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             estimated_bitrate = 1_000_000  # ~8 Mbps
             start_bytes = int(start_seconds * estimated_bitrate)
 
-        # Get video info from cache (includes content length from formats)
-        # This avoids making a HEAD request for each Range request
-        video_info = await yt_streamer.get_video_info(youtube_url)
-        
-        # Get stream URL
-        stream_url = await yt_streamer.get_stream_url(youtube_url)
+        # Resolve once: either a single muxed upstream URL or a complete,
+        # atomically cached FFmpeg output containing both audio and video.
+        playback = await yt_streamer.get_playback_source(youtube_url)
+        if playback.get("kind") == "file":
+            path = playback["path"]
+            filename = f'youtube_{video_id}{Path(path).suffix}'
+            return web.FileResponse(
+                path,
+                headers={
+                    "Content-Disposition": f'inline; filename="{filename}"',
+                    "Cache-Control": "public, max-age=3600",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                    "Access-Control-Allow-Headers": "Range, Content-Type",
+                    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        stream_url = playback.get("url")
         if not stream_url:
             return web.Response(text="No stream URL found", status=500)
 
-        # Do not guess size from the first metadata format: it may be a
-        # different DASH track. Read the actual selected muxed URL instead.
         content_length = None
         upstream_content_type = "video/mp4"
 
