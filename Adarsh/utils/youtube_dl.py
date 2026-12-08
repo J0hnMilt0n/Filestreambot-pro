@@ -66,9 +66,9 @@ class YouTubeStreamer:
         self.cookie_file = os.getenv("YOUTUBE_COOKIES_FILE", "/app/youtube_cookies.txt")
         # Cookie content from env var (alternative to file)
         self.cookie_content = os.getenv("YOUTUBE_COOKIES")
-        self._cookie_temp_file = None
-        # Cached cookie path for reuse across format attempts (prevents temp file leak)
-        self._cached_cookie_path: Optional[str] = None
+        # Isolated cookie snapshots keyed by asyncio task so concurrent
+        # yt-dlp requests cannot share or delete one another's cookie file.
+        self._cookie_temp_files: Dict[Any, str] = {}
         # Cookie invalidation state (persists across method calls)
         self._cookies_invalidated = False
         # Cache for video info to avoid duplicate calls
@@ -85,100 +85,100 @@ class YouTubeStreamer:
         self._invidious_skip_threshold = 3  # Skip Invidious after 3 consecutive failures
 
     def _prepare_cookies(self) -> Optional[str]:
-        """Prepare cookie file from env var or existing file. Returns path or None.
-        Caches the result to avoid creating multiple temp files per session."""
-        # Return cached path if already prepared
-        if self._cached_cookie_path is not None:
-            logger.debug("Using cached cookie path: %s", self._cached_cookie_path)
-            return self._cached_cookie_path
-        
-        logger.info("_prepare_cookies called: _cookies_invalidated=%s, cookie_content_set=%s, cookie_file=%s", 
-                    self._cookies_invalidated, bool(self.cookie_content), self.cookie_file)
-        # If cookies were invalidated, don't try again
+        """Create a private cookie snapshot for the current async request.
+
+        yt-dlp can rewrite its cookie input after extraction. Per-task snapshots
+        keep the configured source immutable and prevent concurrent requests from
+        deleting or modifying each other's cookie files.
+        """
+        task = asyncio.current_task()
+        if task is None:
+            logger.warning("Cookie preparation called outside an asyncio task")
+            return None
+
+        cached_path = self._cookie_temp_files.get(task)
+        if cached_path and os.path.exists(cached_path):
+            return cached_path
+
+        logger.info(
+            "_prepare_cookies called: _cookies_invalidated=%s, cookie_content_set=%s, cookie_file=%s",
+            self._cookies_invalidated, bool(self.cookie_content), self.cookie_file
+        )
         if self._cookies_invalidated:
             logger.info("Cookies invalidated, skipping cookie preparation")
             return None
-        
-        # Priority 1: Cookie content from env var (write to temp file)
-        if self.cookie_content:
-            import tempfile
-            self._cookie_temp_file = tempfile.NamedTemporaryFile(
-                mode='w', suffix='.txt', delete=False, prefix='yt_cookies_'
+
+        import tempfile
+
+        def write_snapshot(content: str, source: str) -> str:
+            handle = tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", delete=False, prefix="yt_cookies_snapshot_"
             )
-            self._cookie_temp_file.write(self.cookie_content)
-            self._cookie_temp_file.close()
-            self._cached_cookie_path = self._cookie_temp_file.name
-            logger.info("Using YouTube cookies from YOUTUBE_COOKIES env var (temp: %s)", self._cached_cookie_path)
-            return self._cached_cookie_path
-        
-        # Priority 2: Base64 encoded cookies from env var (write to temp file)
+            try:
+                handle.write(content)
+                handle.close()
+            except Exception:
+                handle.close()
+                try:
+                    os.unlink(handle.name)
+                except OSError:
+                    pass
+                raise
+            self._cookie_temp_files[task] = handle.name
+            logger.info("Prepared private YouTube cookie snapshot from %s", source)
+            return handle.name
+
+        if self.cookie_content:
+            return write_snapshot(self.cookie_content, "YOUTUBE_COOKIES env var")
+
         b64_cookies = os.getenv("YOUTUBE_COOKIES_B64")
         if b64_cookies:
-            import tempfile
             try:
-                decoded = base64.b64decode(b64_cookies).decode()
-                self._cookie_temp_file = tempfile.NamedTemporaryFile(
-                    mode='w', suffix='.txt', delete=False, prefix='yt_cookies_'
-                )
-                self._cookie_temp_file.write(decoded)
-                self._cookie_temp_file.close()
-                self._cached_cookie_path = self._cookie_temp_file.name
-                logger.info("Using YouTube cookies from YOUTUBE_COOKIES_B64 env var (temp: %s)", self._cached_cookie_path)
-                return self._cached_cookie_path
-            except Exception as e:
-                logger.warning("Failed to decode YOUTUBE_COOKIES_B64: %s", e)
-        
-        # Priority 3: Cookie file from env var or default (only if not invalidated)
+                decoded = base64.b64decode(b64_cookies, validate=True).decode("utf-8")
+                return write_snapshot(decoded, "YOUTUBE_COOKIES_B64 env var")
+            except Exception as exc:
+                logger.warning("Failed to decode YOUTUBE_COOKIES_B64: %s", exc)
+
         if self.cookie_file and os.path.exists(self.cookie_file):
-            # Validate cookie file is readable, has content, AND is parseable by MozillaCookieJar
             try:
-                with open(self.cookie_file, 'r') as f:
-                    content = f.read().strip()
-                if not content:
+                with open(self.cookie_file, "r", encoding="utf-8") as cookie_source:
+                    content = cookie_source.read()
+                if not content.strip():
                     logger.warning("Cookie file %s is empty, ignoring", self.cookie_file)
                     return None
-                
-                # Validate cookie format by trying to parse with MozillaCookieJar
+
                 import http.cookiejar
                 test_jar = http.cookiejar.MozillaCookieJar()
                 test_jar.load(self.cookie_file, ignore_discard=True, ignore_expires=True)
                 if len(test_jar) == 0:
-                    logger.warning("Cookie file %s has no valid cookies (parsing failed or all entries invalid), ignoring", self.cookie_file)
+                    logger.warning(
+                        "Cookie file %s has no valid cookies; ignoring it", self.cookie_file
+                    )
                     return None
-                
-                # yt-dlp may rewrite its cookie input after extraction (for
-                # example, dropping cookies it considers expired). Never let it
-                # mutate the persistent Koyeb-mounted source file: give every
-                # extraction a private snapshot that _cleanup_cookies removes.
-                import tempfile
-                self._cookie_temp_file = tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".txt", delete=False, prefix="yt_cookies_snapshot_"
-                )
-                self._cookie_temp_file.write(content)
-                self._cookie_temp_file.close()
-                self._cached_cookie_path = self._cookie_temp_file.name
-                logger.info(
-                    "Using a private YouTube cookie snapshot from %s (%d cookies)",
-                    self.cookie_file, len(test_jar)
-                )
-                return self._cached_cookie_path
-            except http.cookiejar.LoadError as e:
-                logger.warning("Cookie file %s format invalid (LoadError: %s), ignoring", self.cookie_file, e)
+
+                snapshot = write_snapshot(content, self.cookie_file)
+                logger.info("Loaded %d cookies into private snapshot", len(test_jar))
+                return snapshot
+            except (OSError, http.cookiejar.LoadError, UnicodeError) as exc:
+                logger.warning("Cookie file %s could not be read or parsed: %s", self.cookie_file, exc)
                 return None
-        
+
         logger.info("No valid cookie source found, proceeding without cookies")
         return None
 
     def _cleanup_cookies(self):
-        """Clean up temporary cookie file and clear cached path."""
-        if self._cookie_temp_file and os.path.exists(self._cookie_temp_file.name):
+        """Remove only the current async request's private cookie snapshot."""
+        task = asyncio.current_task()
+        if task is None:
+            return
+        cookie_path = self._cookie_temp_files.pop(task, None)
+        if cookie_path:
             try:
-                os.unlink(self._cookie_temp_file.name)
-            except Exception:
+                os.unlink(cookie_path)
+            except FileNotFoundError:
                 pass
-            self._cookie_temp_file = None
-        # Clear cached path so next call re-prepares cookies
-        self._cached_cookie_path = None
+            except OSError as exc:
+                logger.debug("Could not remove temporary YouTube cookie snapshot: %s", exc)
 
     def _get_base_cmd(self):
         """Base yt-dlp command with anti-bot options and SABR support."""
