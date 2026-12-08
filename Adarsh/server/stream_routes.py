@@ -1077,13 +1077,12 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
 
 
 async def player_page(request):
-    """Serve a Telegram player or redirect YouTube IDs to the dual-track player."""
+    """Serve the Telegram player and preserve YouTube IDs as watch-route fallbacks."""
     file_name = unquote(request.match_info.get("file_name", "")).replace("+", " ")
-    youtube_id_param = request.query.get("id")
-    if youtube_id_param and is_youtube_url(youtube_id_param):
-        youtube_id = extract_youtube_id(youtube_id_param)
-        return web.HTTPFound(f"/youtube/{youtube_id}?title={quote(file_name)}")
 
+    # For numeric Telegram message IDs, keep this player URL and pass any
+    # YouTube fallback query parameter through to /watch/{id}/{filename}.
+    # Do not redirect the page to the standalone /youtube/{video_id} player.
     raw_id = request.match_info.get("id", "")
     try:
         file_id = int(raw_id)
