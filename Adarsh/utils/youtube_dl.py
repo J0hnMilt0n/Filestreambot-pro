@@ -73,6 +73,7 @@ class YouTubeStreamer:
         self._cookies_invalidated = False
         # Cache for video info to avoid duplicate calls
         self._info_cache: Dict[str, Dict[str, Any]] = {}
+        self._info_cache_expiry: Dict[str, float] = {}
         # Cache for stream URLs to avoid re-extraction on seeks
         self._stream_url_cache: Dict[str, str] = {}
         # Track Invidious failures to skip if consistently failing
@@ -381,8 +382,11 @@ class YouTubeStreamer:
         import json
         video_id = self._extract_video_id(url)
         cached = self._info_cache.get(video_id)
-        if cached:
+        if cached and self._info_cache_expiry.get(video_id, 0) > asyncio.get_running_loop().time():
             return cached
+        if cached:
+            self._info_cache.pop(video_id, None)
+            self._info_cache_expiry.pop(video_id, None)
 
         has_deno = await self._check_deno()
         env = os.environ.copy()
@@ -428,12 +432,14 @@ class YouTubeStreamer:
                         logger.exception("yt-dlp metadata extraction failed on the single no-cookie retry")
                         info = {"id": video_id, "title": "YouTube Video", "formats": []}
             self._info_cache[video_id] = info
+            cache_seconds = 3600 if info.get("formats") else 30
+            self._info_cache_expiry[video_id] = asyncio.get_running_loop().time() + cache_seconds
             logger.info("yt-dlp metadata ready for %s (Deno available: %s)", video_id, has_deno)
             return info
         finally:
             self._cleanup_cookies()
 
-    async def get_stream_url(self, url: str, quality: str = "best[acodec!=none][vcodec!=none]") -> str:
+    async def get_stream_url(self, url: str, quality: str = "best[acodec!=none][vcodec!=none]") -> Optional[str]:
         """Return one muxed A/V URL; separate tracks are handled by get_playback_source."""
         video_id = self._extract_video_id(url)
         cache_key = f"{video_id}:{quality}"
