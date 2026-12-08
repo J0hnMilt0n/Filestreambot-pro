@@ -278,10 +278,12 @@ class YouTubeStreamer:
         # Prioritize instances known to work better
         # Added more instances for better reliability on Koyeb
         invidious_instances = [
-            # "https://yewtu.be",
-            # "https://invidious.tiekoetter.com",
+            # Add maintained public instances here only when actively configured.
         ]
-        
+        if not invidious_instances:
+            logger.debug("Invidious is disabled; skipping metadata fallback")
+            return None
+
         for instance in invidious_instances:
             try:
                 invidious_url = f"{instance}/api/v1/videos/{video_id}"
@@ -335,9 +337,12 @@ class YouTubeStreamer:
             return None
         
         invidious_instances = [
-            # "https://yewtu.be",
-            # "https://invidious.tiekoetter.com",
-        ]        
+            # Add maintained public instances here only when actively configured.
+        ]
+        if not invidious_instances:
+            logger.debug("Invidious is disabled; skipping stream fallback")
+            return None
+
         for instance in invidious_instances:
             try:
                 invidious_url = f"{instance}/api/v1/videos/{video_id}"
@@ -549,7 +554,7 @@ class YouTubeStreamer:
         self._info_cache[video_id] = minimal_info
         return minimal_info
 
-    async def get_stream_url(self, url: str, quality: str = "best[ext=mp4]/best") -> str:
+    async def get_stream_url(self, url: str, quality: str = "best[acodec!=none][vcodec!=none]") -> str:
         """Get direct stream URL. Try Invidious FIRST (fast), then yt-dlp as fallback."""
         video_id = self._extract_video_id(url)
         
@@ -648,12 +653,17 @@ class YouTubeStreamer:
                             continue
                         
                         if proc.returncode == 0:
-                            urls = stdout.decode().strip().split('\n')
-                            if urls and urls[0]:
-                                logger.info("Got stream URL with format: %s (player_client: %s, cookies: %s)", fmt, player_client, use_cookies)
+                            urls = [line.strip() for line in stdout.decode().splitlines() if line.strip()]
+                            if len(urls) == 1:
+                                logger.info("Got single-file A/V stream URL with format: %s (player_client: %s, cookies: %s)", fmt, player_client, use_cookies)
                                 self._stream_url_cache[cache_key] = urls[0]
                                 self._cleanup_cookies()
                                 return urls[0]
+                            if len(urls) > 1:
+                                logger.warning(
+                                    "yt-dlp returned %d separate media URLs for format %s; refusing to stream only the first track",
+                                    len(urls), fmt
+                                )
                         
                         stderr_str = stderr.decode()[:300]
                         logger.warning("Format %s (client: %s, cookies: %s) failed: %s", fmt, player_client, use_cookies, stderr_str)
@@ -731,8 +741,10 @@ class YouTubeStreamer:
                         except ValueError:
                             cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
                     
-                    # No -f flag - let yt-dlp pick the best available format
-                    cmd.extend(["-g", url])
+                    # Require a single muxed file containing both audio and video.
+                    # Do not let yt-dlp select separate DASH tracks: this proxy
+                    # serves one byte-addressable URL and cannot mux two URLs.
+                    cmd.extend(["-g", "-f", "best[acodec!=none][vcodec!=none]", url])
                     
                     try:
                         proc = await asyncio.create_subprocess_exec(
@@ -751,12 +763,17 @@ class YouTubeStreamer:
                             continue
                         
                         if proc.returncode == 0:
-                            urls = stdout.decode().strip().split('\n')
-                            if urls and urls[0]:
-                                logger.info("Got stream URL with auto-format (player_client: %s, cookies: %s)", player_client, use_cookies)
+                            urls = [line.strip() for line in stdout.decode().splitlines() if line.strip()]
+                            if len(urls) == 1:
+                                logger.info("Got single-file A/V stream URL with safe fallback format (player_client: %s, cookies: %s)", player_client, use_cookies)
                                 self._stream_url_cache[cache_key] = urls[0]
                                 self._cleanup_cookies()
                                 return urls[0]
+                            if len(urls) > 1:
+                                logger.warning(
+                                    "yt-dlp returned %d separate media URLs in safe fallback; refusing video-only playback",
+                                    len(urls)
+                                )
                         
                         stderr_str = stderr.decode()[:300]
                         logger.warning("Auto-format (client: %s, cookies: %s) failed: %s", player_client, use_cookies, stderr_str)
@@ -798,7 +815,7 @@ class YouTubeStreamer:
         start: int = 0,
         end: Optional[int] = None,
         chunk_size: int = 512 * 1024,
-        quality: str = "best[ext=mp4]/best"
+        quality: str = "best[acodec!=none][vcodec!=none]"
     ) -> AsyncGenerator[bytes, None]:
         """Stream video content by proxying direct URL from yt-dlp."""
         
