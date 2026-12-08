@@ -76,6 +76,10 @@ class YouTubeStreamer:
         self._info_cache_expiry: Dict[str, float] = {}
         # Cache for stream URLs to avoid re-extraction on seeks
         self._stream_url_cache: Dict[str, str] = {}
+        # Short-lived signed URLs for independently proxied DASH tracks.
+        self._track_source_cache: Dict[str, Dict[str, Any]] = {}
+        self._track_source_expiry: Dict[str, float] = {}
+        self._track_source_locks: Dict[str, asyncio.Lock] = {}
         # Track Invidious failures to skip if consistently failing
         self._invidious_failures = 0
         self._invidious_skip_threshold = 3  # Skip Invidious after 3 consecutive failures
@@ -432,7 +436,8 @@ class YouTubeStreamer:
                         logger.exception("yt-dlp metadata extraction failed on the single no-cookie retry")
                         info = {"id": video_id, "title": "YouTube Video", "formats": []}
             self._info_cache[video_id] = info
-            cache_seconds = 3600 if info.get("formats") else 30
+            # YouTube media URLs are signed and can expire; keep format metadata short-lived.
+            cache_seconds = 240 if info.get("formats") else 30
             self._info_cache_expiry[video_id] = asyncio.get_running_loop().time() + cache_seconds
             logger.info("yt-dlp metadata ready for %s (Deno available: %s)", video_id, has_deno)
             return info
@@ -484,6 +489,121 @@ class YouTubeStreamer:
         finally:
             self._cleanup_cookies()
         return None
+
+    async def get_separate_track_sources(self, url: str, refresh: bool = False) -> dict:
+        """Resolve browser-compatible video-only and audio-only URLs for synchronized playback."""
+        video_id = self._extract_video_id(url)
+        loop = asyncio.get_running_loop()
+        if refresh:
+            self._track_source_cache.pop(video_id, None)
+            self._track_source_expiry.pop(video_id, None)
+            self._info_cache.pop(video_id, None)
+            self._info_cache_expiry.pop(video_id, None)
+
+        cached = self._track_source_cache.get(video_id)
+        if cached and self._track_source_expiry.get(video_id, 0) > loop.time():
+            return cached
+
+        lock = self._track_source_locks.setdefault(video_id, asyncio.Lock())
+        async with lock:
+            cached = self._track_source_cache.get(video_id)
+            if cached and self._track_source_expiry.get(video_id, 0) > loop.time():
+                return cached
+
+            info = await self.get_video_info(url)
+            formats = info.get("formats", [])
+
+            # Prefer H.264 + AAC in MP4 because it has the broadest browser support.
+            video_formats = [
+                item for item in formats
+                if item.get("url")
+                and item.get("vcodec") not in (None, "none")
+                and item.get("acodec") in (None, "none")
+                and (item.get("vcodec") or "").lower().startswith(("avc1", "h264"))
+                and item.get("ext") == "mp4"
+            ]
+            audio_formats = [
+                item for item in formats
+                if item.get("url")
+                and item.get("acodec") not in (None, "none")
+                and item.get("vcodec") in (None, "none")
+                and item.get("ext") in ("m4a", "mp4")
+                and any(codec in (item.get("acodec") or "").lower() for codec in ("mp4a", "aac"))
+            ]
+
+            # Fall back to a matched WebM pair when MP4 tracks are unavailable.
+            if not video_formats or not audio_formats:
+                video_formats = [
+                    item for item in formats
+                    if item.get("url")
+                    and item.get("vcodec") not in (None, "none")
+                    and item.get("acodec") in (None, "none")
+                    and any(codec in (item.get("vcodec") or "").lower() for codec in ("vp9", "vp09", "vp8", "av01"))
+                    and item.get("ext") == "webm"
+                ]
+                audio_formats = [
+                    item for item in formats
+                    if item.get("url")
+                    and item.get("acodec") not in (None, "none")
+                    and item.get("vcodec") in (None, "none")
+                    and item.get("ext") == "webm"
+                    and any(codec in (item.get("acodec") or "").lower() for codec in ("opus", "vorbis"))
+                ]
+
+            if not video_formats or not audio_formats:
+                raise RuntimeError("YouTube did not provide a browser-compatible separate audio/video pair")
+
+            video_formats.sort(
+                key=lambda item: (item.get("height") or 0, item.get("tbr") or 0),
+                reverse=True
+            )
+            audio_formats.sort(
+                key=lambda item: (item.get("abr") or 0, item.get("tbr") or 0),
+                reverse=True
+            )
+            video_fmt, audio_fmt = video_formats[0], audio_formats[0]
+            video_url, audio_url = video_fmt.get("url"), audio_fmt.get("url")
+
+            if not video_url or not audio_url:
+                selector = f"{video_fmt.get('format_id')}+{audio_fmt.get('format_id')}"
+                command, env = self._get_base_cmd()
+                command.extend(["-g", "-f", selector, url])
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *command,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env
+                    )
+                    stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=45)
+                    resolved = [line.strip() for line in stdout.decode(errors="replace").splitlines() if line.strip()]
+                    if proc.returncode != 0 or len(resolved) != 2:
+                        raise RuntimeError(
+                            stderr.decode(errors="replace")[-1200:]
+                            or "yt-dlp did not return both DASH track URLs"
+                        )
+                    video_url, audio_url = resolved
+                finally:
+                    self._cleanup_cookies()
+
+            result = {
+                "video_url": video_url,
+                "audio_url": audio_url,
+                "title": info.get("title") or "YouTube Video",
+                "duration": info.get("duration"),
+                "video_mime": "video/mp4" if video_fmt.get("ext") == "mp4" else "video/webm",
+                "audio_mime": "audio/mp4" if audio_fmt.get("ext") in ("m4a", "mp4") else "audio/webm",
+                "video_format_id": video_fmt.get("format_id"),
+                "audio_format_id": audio_fmt.get("format_id"),
+            }
+            self._track_source_cache[video_id] = result
+            self._track_source_expiry[video_id] = loop.time() + 240
+            logger.info(
+                "Resolved separate playback tracks for %s: video=%s (%sp), audio=%s (%s kbps)",
+                video_id, result["video_format_id"], video_fmt.get("height"),
+                result["audio_format_id"], audio_fmt.get("abr")
+            )
+            return result
 
     async def _run_ffmpeg(self, command: list, video_id: str, duration=None, timeout: int = 900):
         """Run FFmpeg while reporting progress and retaining useful error output."""
