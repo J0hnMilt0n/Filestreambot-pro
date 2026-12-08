@@ -618,17 +618,10 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         if not stream_url:
             return web.Response(text="No stream URL found", status=500)
 
-        # Determine content length from cached video info
+        # Do not guess size from the first metadata format: it may be a
+        # different DASH track. Read the actual selected muxed URL instead.
         content_length = None
-        if video_info and video_info.get("formats"):
-            # Find the format that matches our stream URL
-            for fmt in video_info["formats"]:
-                if fmt.get("url") == stream_url or (fmt.get("manifest_url") and fmt["manifest_url"] == stream_url):
-                    content_length = fmt.get("filesize") or fmt.get("filesize_approx")
-                    break
-            # If not found, use the first format's size as approximation
-            if content_length is None and video_info["formats"]:
-                content_length = video_info["formats"][0].get("filesize") or video_info["formats"][0].get("filesize_approx")
+        upstream_content_type = "video/mp4"
 
         # Prepare headers for upstream request
         import aiohttp
@@ -638,41 +631,33 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
             "Accept-Language": "en-US,en;q=0.9",
             "Origin": "https://www.youtube.com",
         }
-        if start_bytes or end_bytes:
-            range_val = f"bytes={start_bytes}-"
-            if end_bytes:
-                range_val += str(end_bytes)
-            headers_upstream["Range"] = range_val
-
         cookie_path = yt_streamer._prepare_cookies()
         cookie_jar = load_aiohttp_cookie_jar(cookie_path)
 
         timeout = aiohttp.ClientTimeout(total=300, connect=30, sock_read=30)
         connector = aiohttp.TCPConnector(limit=10)
         
-        # If we don't have content_length from cache, make a HEAD request (first time only)
-        if content_length is None:
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector, cookie_jar=cookie_jar) as session:
-                async with session.head(stream_url, headers=headers_upstream) as resp:
-                    if resp.status in (200, 206):
-                        cl = resp.headers.get("Content-Length")
-                        if cl:
-                            content_length = int(cl)
-                        # Also check Content-Range for total size
-                        cr = resp.headers.get("Content-Range")
-                        if cr and "/" in cr:
-                            try:
-                                total_size = int(cr.split("/")[-1])
-                                if content_length is None:
-                                    content_length = total_size
-                            except (ValueError, IndexError):
-                                pass
+        # HEAD is intentionally un-ranged so Content-Length is the total size
+        # of this exact selected media object.
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector, cookie_jar=cookie_jar) as session:
+            async with session.head(stream_url, headers=headers_upstream) as resp:
+                if resp.status in (200, 206):
+                    cl = resp.headers.get("Content-Length")
+                    if cl:
+                        content_length = int(cl)
+                    upstream_content_type = resp.headers.get("Content-Type", upstream_content_type).split(";", 1)[0]
+                    cr = resp.headers.get("Content-Range")
+                    if cr and "/" in cr:
+                        try:
+                            content_length = int(cr.split("/")[-1])
+                        except (ValueError, IndexError):
+                            pass
 
         # Now prepare response headers
         response_headers = {
-            "Content-Type": "video/mp4",
+            "Content-Type": upstream_content_type,
             "Accept-Ranges": "bytes",
-            "Content-Disposition": f'inline; filename="youtube_{video_id}.mp4"',
+            "Content-Disposition": f'inline; filename="youtube_{video_id}"',
             "Cache-Control": "public, max-age=3600",
             "X-Content-Type-Options": "nosniff",
             # CORS headers for video element
