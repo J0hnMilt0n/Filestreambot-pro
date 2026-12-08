@@ -146,8 +146,21 @@ class YouTubeStreamer:
                     logger.warning("Cookie file %s has no valid cookies (parsing failed or all entries invalid), ignoring", self.cookie_file)
                     return None
                 
-                logger.info("Using YouTube cookies from %s (%d cookies)", self.cookie_file, len(test_jar))
-                self._cached_cookie_path = self.cookie_file
+                # yt-dlp may rewrite its cookie input after extraction (for
+                # example, dropping cookies it considers expired). Never let it
+                # mutate the persistent Koyeb-mounted source file: give every
+                # extraction a private snapshot that _cleanup_cookies removes.
+                import tempfile
+                self._cookie_temp_file = tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".txt", delete=False, prefix="yt_cookies_snapshot_"
+                )
+                self._cookie_temp_file.write(content)
+                self._cookie_temp_file.close()
+                self._cached_cookie_path = self._cookie_temp_file.name
+                logger.info(
+                    "Using a private YouTube cookie snapshot from %s (%d cookies)",
+                    self.cookie_file, len(test_jar)
+                )
                 return self._cached_cookie_path
             except http.cookiejar.LoadError as e:
                 logger.warning("Cookie file %s format invalid (LoadError: %s), ignoring", self.cookie_file, e)
@@ -428,13 +441,34 @@ class YouTubeStreamer:
                     logger.error("yt-dlp metadata extraction failed without cookies: %s", first_error)
                     info = {"id": video_id, "title": "YouTube Video", "formats": []}
                 else:
-                    logger.warning("yt-dlp metadata extraction failed; retrying once without cookies: %s", first_error)
-                    del clean_cmd[cookie_index:cookie_index + 2]
-                    try:
-                        info = await run(clean_cmd)
-                    except Exception:
-                        logger.exception("yt-dlp metadata extraction failed on the single no-cookie retry")
+                    error_text = str(first_error).lower()
+                    bot_verification = any(marker in error_text for marker in (
+                        "sign in to confirm you're not a bot",
+                        "confirm you're not a bot",
+                        "not a bot",
+                    ))
+                    if bot_verification:
+                        # Removing cookies cannot solve a bot-verification
+                        # challenge and only creates another request. Preserve
+                        # the original error so operators know to refresh the
+                        # exported YouTube cookies or review the deployment IP.
+                        logger.error(
+                            "YouTube rejected cookie-authenticated metadata for %s "
+                            "with bot verification; skipping the ineffective no-cookie retry: %s",
+                            video_id, first_error
+                        )
                         info = {"id": video_id, "title": "YouTube Video", "formats": []}
+                    else:
+                        logger.warning(
+                            "yt-dlp metadata extraction failed; retrying once without cookies: %s",
+                            first_error
+                        )
+                        del clean_cmd[cookie_index:cookie_index + 2]
+                        try:
+                            info = await run(clean_cmd)
+                        except Exception:
+                            logger.exception("yt-dlp metadata extraction failed on the single no-cookie retry")
+                            info = {"id": video_id, "title": "YouTube Video", "formats": []}
             self._info_cache[video_id] = info
             # YouTube media URLs are signed and can expire; keep format metadata short-lived.
             cache_seconds = 240 if info.get("formats") else 30
