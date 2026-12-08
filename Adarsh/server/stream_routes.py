@@ -344,18 +344,27 @@ async def media_streamer(request):
                 if file_client_affinity.get(file_id) == candidate_index:
                     file_client_affinity.pop(file_id, None)
                 await candidate_streamer.client.disconnect()
+                # An invalid Telegram authorization is not a reason to probe
+                # every remaining bot for the same message.
+                break
             except FIleNotFound as error:
                 last_client_error = error
                 logger.warning(
-                    "Streaming client %s could not access file %s; trying another client",
+                    "Streaming client %s cannot find/access file %s; "
+                    "skipping further bot lookups and using YouTube fallback when available",
                     candidate_index, file_id
                 )
+                # A missing message/media is not a rate limit. Other bots are
+                # unlikely to improve this lookup, so avoid serial lookups.
+                break
             except Exception as error:
                 last_client_error = error
                 logger.exception(
-                    "Streaming client %s failed to retrieve file %s; trying another client",
+                    "Streaming client %s failed to retrieve file %s; "
+                    "stopping bot rotation because the failure was not FloodWait",
                     candidate_index, file_id
                 )
+                break
 
         if file_properties is None:
             if youtube_id_param and is_youtube_url(youtube_id_param):
