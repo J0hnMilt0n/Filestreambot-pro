@@ -332,7 +332,8 @@ async def media_streamer(request):
                 last_client_error = error
                 logger.error(
                     "Streaming client %s has an expired authorization; "
-                    "trying another bot client",                    candidate_index
+                    "trying another bot client",
+                    candidate_index
                 )
                 multi_clients.pop(candidate_index, None)
                 work_loads.pop(candidate_index, None)
