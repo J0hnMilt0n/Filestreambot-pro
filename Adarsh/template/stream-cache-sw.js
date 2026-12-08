@@ -393,8 +393,18 @@ self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
 self.addEventListener("activate", event => event.waitUntil(self.clients.claim()));
 self.addEventListener("fetch", event => {
   const url = new URL(event.request.url);
-  if (url.origin !== self.location.origin || !url.pathname.startsWith("/watch/") ||
+  if (url.origin !== self.location.origin ||
       (event.request.method !== "GET" && event.request.method !== "HEAD")) return;
+
+  // YouTube fallback is a synchronized pair of independent audio/video
+  // resources, not one cacheable Telegram file. Let both /youtube/* track
+  // requests and the legacy /watch/youtube?id=... navigation bypass this
+  // single-resource IndexedDB range cache entirely.
+  const youtubeId = url.searchParams.get("id") || "";
+  const youtubeFallback = url.pathname === "/watch/youtube" ||
+    /^[A-Za-z0-9_-]{11}$/.test(youtubeId) ||
+    /(?:youtube\.com\/watch\?v=|youtu\.be\/)[A-Za-z0-9_-]{11}/i.test(youtubeId);
+  if (youtubeFallback || !url.pathname.startsWith("/watch/")) return;
   if (event.request.method === "HEAD") return;
 
   let finishLifetime;
