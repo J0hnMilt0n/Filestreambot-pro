@@ -513,10 +513,24 @@ class YouTubeStreamer:
             info = await self.get_video_info(url)
             formats = info.get("formats", [])
 
-            # Prefer H.264 + AAC in MP4 because it has the broadest browser support.
+            # Only select standalone HTTP(S) media resources. HLS/DASH manifests and
+            # fragment-based protocols are not single files the browser can parse
+            # through this byte-range proxy.
+            def is_direct_media(item):
+                media_url = (item.get("url") or "").lower()
+                protocol = (item.get("protocol") or "").lower()
+                path = media_url.split("?", 1)[0]
+                return (
+                    bool(media_url)
+                    and protocol in ("http", "https")
+                    and not path.endswith((".m3u8", ".m3u", ".mpd"))
+                    and "mpegurl" not in (item.get("format_note") or "").lower()
+                )
+
+            # Prefer H.264 + AAC in standalone MP4/M4A resources.
             video_formats = [
                 item for item in formats
-                if item.get("url")
+                if is_direct_media(item)
                 and item.get("vcodec") not in (None, "none")
                 and item.get("acodec") in (None, "none")
                 and (item.get("vcodec") or "").lower().startswith(("avc1", "h264"))
@@ -524,26 +538,26 @@ class YouTubeStreamer:
             ]
             audio_formats = [
                 item for item in formats
-                if item.get("url")
+                if is_direct_media(item)
                 and item.get("acodec") not in (None, "none")
                 and item.get("vcodec") in (None, "none")
                 and item.get("ext") in ("m4a", "mp4")
                 and any(codec in (item.get("acodec") or "").lower() for codec in ("mp4a", "aac"))
             ]
 
-            # Fall back to a matched WebM pair when MP4 tracks are unavailable.
+            # Fall back to a matched WebM pair, still requiring direct HTTP(S) URLs.
             if not video_formats or not audio_formats:
                 video_formats = [
                     item for item in formats
-                    if item.get("url")
+                    if is_direct_media(item)
                     and item.get("vcodec") not in (None, "none")
                     and item.get("acodec") in (None, "none")
-                    and any(codec in (item.get("vcodec") or "").lower() for codec in ("vp9", "vp09", "vp8", "av01"))
+                    and any(codec in (item.get("vcodec") or "").lower() for codec in ("vp9", "vp09", "vp8"))
                     and item.get("ext") == "webm"
                 ]
                 audio_formats = [
                     item for item in formats
-                    if item.get("url")
+                    if is_direct_media(item)
                     and item.get("acodec") not in (None, "none")
                     and item.get("vcodec") in (None, "none")
                     and item.get("ext") == "webm"
@@ -599,9 +613,16 @@ class YouTubeStreamer:
             self._track_source_cache[video_id] = result
             self._track_source_expiry[video_id] = loop.time() + 240
             logger.info(
-                "Resolved separate playback tracks for %s: video=%s (%sp), audio=%s (%s kbps)",
-                video_id, result["video_format_id"], video_fmt.get("height"),
-                result["audio_format_id"], audio_fmt.get("abr")
+                "Resolved direct separate playback tracks for %s: "
+                "video=%s protocol=%s ext=%s codec=%s mime=%s height=%s; "
+                "audio=%s protocol=%s ext=%s codec=%s mime=%s bitrate=%s",
+                video_id,
+                result["video_format_id"], video_fmt.get("protocol"),
+                video_fmt.get("ext"), video_fmt.get("vcodec"),
+                result["video_mime"], video_fmt.get("height"),
+                result["audio_format_id"], audio_fmt.get("protocol"),
+                audio_fmt.get("ext"), audio_fmt.get("acodec"),
+                result["audio_mime"], audio_fmt.get("abr")
             )
             return result
 
