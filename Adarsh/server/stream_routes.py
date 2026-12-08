@@ -664,10 +664,25 @@ async def youtube_track_stream(request):
                                 status=502
                             )
 
+                        upstream_content_type = upstream.headers.get("Content-Type", "").split(";", 1)[0].lower()
+                        if track == "video" and (
+                            "mpegurl" in upstream_content_type
+                            or "vnd.apple" in upstream_content_type
+                            or upstream_content_type in ("application/x-mpegurl", "application/vnd.apple.mpegurl")
+                        ):
+                            logger.error(
+                                "Refusing HLS manifest as video media for %s: content_type=%s "
+                                "format_id=%s; selected URL is not a standalone video stream",
+                                video_id, upstream_content_type, sources.get("video_format_id")
+                            )
+                            return web.Response(
+                                text="YouTube returned an HLS manifest instead of a direct video stream",
+                                status=502,
+                                headers={"X-YouTube-Track-Error": "hls-manifest"}
+                            )
+
                         response_headers = {
-                            "Content-Type": upstream.headers.get(
-                                "Content-Type", sources[f"{track}_mime"]
-                            ).split(";", 1)[0],
+                            "Content-Type": upstream_content_type or sources[f"{track}_mime"],
                             "Accept-Ranges": upstream.headers.get("Accept-Ranges", "bytes"),
                             "Cache-Control": "private, max-age=30",
                             "Access-Control-Allow-Origin": "*",
