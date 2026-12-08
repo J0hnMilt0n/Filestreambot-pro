@@ -279,7 +279,9 @@ class YouTubeStreamer:
         for index, (env_name, proxy_url) in enumerate(attempts, start=1):
             attempt_command = list(command)
             if proxy_url:
-                attempt_command.extend(["--proxy", proxy_url])
+                # yt-dlp options must precede the trailing video URL.
+                insert_at = max(1, len(attempt_command) - 1)
+                attempt_command[insert_at:insert_at] = ["--proxy", proxy_url]
 
             proc = None
             try:
