@@ -185,6 +185,10 @@ async def media_streamer(request):
             # If path ID is not an integer, check if it's a YouTube URL/ID
             if is_youtube_url(raw_file_id):
                 youtube_id = extract_youtube_id(raw_file_id)
+                # A normal browser navigation gets the synchronized dual-track
+                # player; embedded media requests retain the legacy raw stream.
+                if "text/html" in request.headers.get("Accept", ""):
+                    return web.HTTPFound(f"/youtube/{youtube_id}")
                 youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
                 return await stream_youtube_video(request, youtube_url, youtube_id, start_seconds=start_seconds)
             return web.Response(
@@ -1021,13 +1025,21 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
 
 
 async def player_page(request):
-    """Serve a lightweight HTML5 player that enables per-viewer IndexedDB range caching."""
+    """Serve a Telegram player or redirect YouTube IDs to the dual-track player."""
+    file_name = unquote(request.match_info.get("file_name", "")).replace("+", " ")
+    youtube_id_param = request.query.get("id")
+    if youtube_id_param and is_youtube_url(youtube_id_param):
+        youtube_id = extract_youtube_id(youtube_id_param)
+        return web.HTTPFound(f"/youtube/{youtube_id}?title={quote(file_name)}")
+
+    raw_id = request.match_info.get("id", "")
     try:
-        file_id = int(request.match_info.get("id", ""))
+        file_id = int(raw_id)
     except (TypeError, ValueError):
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw_id):
+            return web.HTTPFound(f"/youtube/{raw_id}?title={quote(file_name)}")
         return web.Response(text="Invalid file ID", status=400)
 
-    file_name = unquote(request.match_info.get("file_name", "")).replace("+", " ")
     safe_title = html.escape(file_name or f"Video {file_id}")
     media_url = f"/watch/{file_id}/{quote(file_name or f'file_{file_id}')}"
     if request.query_string:
@@ -1147,7 +1159,8 @@ async def root_handler(request):
             "ready": "/ready",
             "stream": "/watch/{message_id}/{filename}",
             "download": "/dl/{message_id}/{filename}",
-            "youtube_fallback": "?id=youtube_id_or_url"
+            "youtube_fallback": "?id=youtube_id_or_url",
+            "youtube_player": "/youtube/{video_id}"
         }
     })
 
