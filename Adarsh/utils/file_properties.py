@@ -153,7 +153,10 @@ async def get_file_ids(
             "Unable to retrieve file properties for message %s",
             id
         )
-        raise FIleNotFound
+        # Preserve the original Telegram exception. In particular, the route
+        # must see FloodWaitError so it can cool down this client and try the
+        # next bot. Only an actually missing message/media becomes FIleNotFound.
+        raise
 
 
 def get_hash(media_msg) -> str:
