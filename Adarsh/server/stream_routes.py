@@ -158,9 +158,25 @@ async def media_streamer(request):
             or request.match_info.get("file_id")
         )
 
-        # Check for YouTube ID in query parameter (fallback)
+        # Check for YouTube ID in query parameter (fallback).
         youtube_id_param = request.query.get("id")
-        
+
+        # /watch/youtube?id=... is a player-page alias, not a single media file.
+        # Redirect navigations to the synchronized dual-track player before
+        # attempting to parse the path segment as a Telegram message ID.
+        if youtube_id_param and is_youtube_url(youtube_id_param):
+            youtube_id = extract_youtube_id(youtube_id_param)
+            if (
+                "text/html" in request.headers.get("Accept", "")
+                or request.headers.get("Sec-Fetch-Mode") == "navigate"
+            ):
+                return web.HTTPFound(f"/youtube/{youtube_id}")
+            return web.Response(
+                text=f"Use /youtube/{youtube_id} for synchronized YouTube playback.",
+                status=400,
+                headers={"Cache-Control": "no-store"}
+            )
+
         # Support custom start time via ?start=seconds query parameter
         start_seconds = request.query.get("start")
         start_bytes = 0
@@ -674,14 +690,22 @@ async def youtube_track_stream(request):
                 except asyncio.CancelledError:
                     raise
                 except (ConnectionResetError, ClientConnectionError):
-                    # Browser media elements routinely abort superseded Range
-                    # requests during seek/rebuffer. Do not retry these requests:
-                    # the client no longer wants this byte range.
-                    logger.info(
-                        "YouTube %s track client/upstream connection closed for %s",
+                    # A downstream disconnect is expected when a media element
+                    # replaces a Range request during seek/rebuffer. If the
+                    # browser is still connected, treat this as an upstream
+                    # YouTube connection failure and retry once.
+                    if request.transport is None or request.transport.is_closing():
+                        logger.info(
+                            "YouTube %s track client disconnected for %s; stopping range transfer",
+                            track, video_id
+                        )
+                        return web.Response(status=499)
+                    if attempt:
+                        raise
+                    logger.warning(
+                        "YouTube %s upstream connection reset for %s; retrying once",
                         track, video_id
                     )
-                    return web.Response(status=499)
 
                 except Exception:
                     if attempt:
@@ -694,14 +718,21 @@ async def youtube_track_stream(request):
     except asyncio.CancelledError:
         logger.debug("YouTube %s track request cancelled for %s", track, video_id)
         raise
-    except (ConnectionResetError, ClientConnectionError):
-        # aiohttp closes the upstream response/session as the context managers
-        # unwind. The browser has disconnected, so there is nothing to reply to.
-        logger.info(
-            "YouTube %s track browser disconnected for %s; upstream request closed",
+    except (ConnectionResetError, ClientConnectionError) as exc:
+        if request.transport is None or request.transport.is_closing():
+            logger.info(
+                "YouTube %s track browser disconnected for %s; upstream request closed",
+                track, video_id
+            )
+            return web.Response(status=499)
+        logger.exception(
+            "YouTube %s upstream connection failed for %s",
             track, video_id
         )
-        return web.Response(status=499)
+        return web.Response(
+            text=f"YouTube upstream connection failed: {type(exc).__name__}",
+            status=502
+        )
     except Exception as exc:
         if request.transport is None or request.transport.is_closing():
             logger.info(
