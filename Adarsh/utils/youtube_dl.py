@@ -590,6 +590,9 @@ class YouTubeStreamer:
             logger.info("yt-dlp metadata ready for %s (Deno available: %s)", video_id, has_deno)
             return info
         finally:
+            task = asyncio.current_task()
+            if task is not None:
+                self._task_proxy_urls.pop(task, None)
             self._cleanup_cookies()
 
     async def get_stream_url(self, url: str, quality: str = "best[acodec!=none][vcodec!=none]") -> Optional[str]:
