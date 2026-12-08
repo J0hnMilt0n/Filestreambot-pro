@@ -488,7 +488,39 @@ class YouTubeStreamer:
         cache_dir = os.getenv("YOUTUBE_MEDIA_CACHE_DIR", "/tmp/youtube-media-cache")
         os.makedirs(cache_dir, exist_ok=True)
         ttl = max(300, int(os.getenv("YOUTUBE_MEDIA_CACHE_TTL", "21600")))
+        max_cache_bytes = max(64 * 1024 * 1024, int(os.getenv("YOUTUBE_MEDIA_CACHE_MAX_BYTES", str(1024 * 1024 * 1024))))
         ext_candidates = [".mp4", ".webm", ".mkv"]
+
+        # Remove expired/partial cache artifacts and enforce a disk ceiling.
+        try:
+            entries = []
+            now = time.time()
+            for name in os.listdir(cache_dir):
+                candidate = os.path.join(cache_dir, name)
+                if not os.path.isfile(candidate):
+                    continue
+                stat = os.stat(candidate)
+                if name.endswith(".part") or now - stat.st_mtime > ttl:
+                    try:
+                        os.unlink(candidate)
+                    except OSError:
+                        pass
+                    continue
+                entries.append((stat.st_mtime, candidate, stat.st_size))
+            total_bytes = sum(item[2] for item in entries)
+            for _, candidate, size in sorted(entries):
+                if total_bytes <= max_cache_bytes:
+                    break
+                # Keep the file currently requested; it is checked immediately below.
+                if os.path.basename(candidate).startswith(video_id + "."):
+                    continue
+                try:
+                    os.unlink(candidate)
+                    total_bytes -= size
+                except OSError:
+                    pass
+        except OSError as exc:
+            logger.debug("YouTube media cache cleanup skipped: %s", exc)
         for ext in ext_candidates:
             path = os.path.join(cache_dir, video_id + ext)
             try:
@@ -603,6 +635,14 @@ class YouTubeStreamer:
                 os.replace(temp_path, final_path)
                 logger.info("Created cached A/V output for %s (%s bytes)", video_id, os.path.getsize(final_path))
                 return {"kind": "file", "path": final_path}
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+                raise RuntimeError("FFmpeg A/V merge timed out after 15 minutes")
             except Exception:
                 try:
                     os.unlink(temp_path)
@@ -610,9 +650,14 @@ class YouTubeStreamer:
                     pass
                 raise
             finally:
-                # Bound in-memory lock bookkeeping.
+                # Remove only idle locks; never discard a lock while another
+                # request may be waiting on it.
                 if len(self._merge_locks) > 100:
-                    self._merge_locks.pop(next(iter(self._merge_locks)))
+                    for lock_key, candidate_lock in list(self._merge_locks.items()):
+                        if lock_key != video_id and not candidate_lock.locked():
+                            self._merge_locks.pop(lock_key, None)
+                            if len(self._merge_locks) <= 100:
+                                break
     async def stream_video(
         self,
         url: str,
