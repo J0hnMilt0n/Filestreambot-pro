@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import html
+import json
 from pathlib import Path
 import math
 import mimetypes
@@ -577,6 +578,238 @@ async def media_streamer(request):
         )
 
 
+async def youtube_track_stream(request):
+    """Proxy one YouTube DASH track while preserving browser byte-range requests."""
+    video_id = request.match_info.get("video_id", "")
+    track = request.match_info.get("track", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) or track not in ("video", "audio"):
+        return web.Response(text="Invalid YouTube track request", status=400)
+
+    youtube_url = f"https://www.youtube.com/watch?v={video_id}"
+    yt_streamer = await get_youtube_streamer()
+    upstream_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.youtube.com/",
+        "Origin": "https://www.youtube.com",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    for header_name in ("Range", "If-Range"):
+        if request.headers.get(header_name):
+            upstream_headers[header_name] = request.headers[header_name]
+
+    cookie_path = yt_streamer._prepare_cookies()
+    cookie_jar = load_aiohttp_cookie_jar(cookie_path)
+    yt_streamer._cleanup_cookies()
+
+    import aiohttp
+    timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_read=60)
+    try:
+        async with aiohttp.ClientSession(
+            timeout=timeout,
+            connector=aiohttp.TCPConnector(limit=20),
+            cookie_jar=cookie_jar
+        ) as session:
+            for attempt in range(2):
+                sources = await yt_streamer.get_separate_track_sources(
+                    youtube_url, refresh=bool(attempt)
+                )
+                upstream_url = sources[f"{track}_url"]
+                try:
+                    async with session.request(
+                        request.method,
+                        upstream_url,
+                        headers=upstream_headers,
+                        allow_redirects=True
+                    ) as upstream:
+                        if upstream.status in (403, 410) and attempt == 0:
+                            logger.warning(
+                                "YouTube %s track URL expired for %s; refreshing once",
+                                track, video_id
+                            )
+                            continue
+
+                        if upstream.status not in (200, 206, 416):
+                            error_body = await upstream.content.read(1200)
+                            logger.warning(
+                                "YouTube %s track proxy failed for %s: HTTP %s %s",
+                                track, video_id, upstream.status,
+                                error_body.decode(errors="replace")[-500:]
+                            )
+                            return web.Response(
+                                text=f"YouTube {track} track upstream returned HTTP {upstream.status}",
+                                status=502
+                            )
+
+                        response_headers = {
+                            "Content-Type": upstream.headers.get(
+                                "Content-Type", sources[f"{track}_mime"]
+                            ).split(";", 1)[0],
+                            "Accept-Ranges": upstream.headers.get("Accept-Ranges", "bytes"),
+                            "Cache-Control": "private, max-age=30",
+                            "Access-Control-Allow-Origin": "*",
+                            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+                            "Access-Control-Allow-Headers": "Range, If-Range, Content-Type",
+                            "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+                            "X-Content-Type-Options": "nosniff",
+                        }
+                        for header_name in ("Content-Length", "Content-Range", "Last-Modified", "ETag"):
+                            value = upstream.headers.get(header_name)
+                            if value:
+                                response_headers[header_name] = value
+
+                        response = web.StreamResponse(
+                            status=upstream.status,
+                            headers=response_headers
+                        )
+                        await response.prepare(request)
+                        if request.method != "HEAD" and upstream.status != 416:
+                            async for chunk in upstream.content.iter_chunked(512 * 1024):
+                                await response.write(chunk)
+                        await response.write_eof()
+                        return response
+                except (ConnectionResetError, asyncio.CancelledError):
+                    raise
+                except Exception:
+                    if attempt:
+                        raise
+                    logger.exception(
+                        "YouTube %s track request failed for %s; refreshing URL once",
+                        track, video_id
+                    )
+
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.exception("YouTube %s track proxy error for %s", track, video_id)
+        return web.Response(
+            text=f"YouTube track proxy failed: {type(exc).__name__}: {exc}",
+            status=502
+        )
+
+    return web.Response(text="Unable to refresh YouTube track URL", status=502)
+
+
+async def youtube_player_page(request):
+    """Serve a synchronized two-track player for YouTube adaptive formats."""
+    video_id = request.match_info.get("video_id", "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return web.Response(text="Invalid YouTube video ID", status=400)
+
+    title = html.escape(request.query.get("title") or f"YouTube video {video_id}")
+    safe_video_id = json.dumps(video_id)
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{title}</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#10141d;color:#f5f7fb;font:16px system-ui,sans-serif}}
+main{{max-width:1100px;margin:28px auto;padding:16px}}h1{{font-size:18px;font-weight:600;overflow-wrap:anywhere}}
+video{{display:block;width:100%;max-height:78vh;background:#000;border-radius:10px}}
+#status{{color:#aab4c5;font-size:13px;margin-top:10px;min-height:20px}}
+</style>
+</head>
+<body><main>
+<h1>{title}</h1>
+<video id="video" controls playsinline preload="metadata"></video>
+<audio id="audio" preload="metadata"></audio>
+<div id="status">Resolving separate video and audio tracks…</div>
+</main>
+<script>
+(() => {{
+  const video = document.getElementById("video");
+  const audio = document.getElementById("audio");
+  const status = document.getElementById("status");
+  const id = {safe_video_id};
+  const base = "/youtube/" + encodeURIComponent(id) + "/";
+  let syncTimer = null;
+  let audioReady = false;
+
+  const syncAudioPosition = () => {{
+    if (!audioReady || !Number.isFinite(video.currentTime)) return;
+    let target = video.currentTime;
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {{
+      target = Math.min(target, Math.max(0, audio.duration - 0.05));
+    }}
+    if (Math.abs(audio.currentTime - target) > 0.2) {{
+      try {{ audio.currentTime = target; }} catch (_) {{}}
+    }}
+  }};
+
+  const syncPlayback = async () => {{
+    if (video.paused || video.ended) {{
+      audio.pause();
+      return;
+    }}
+    if (!audioReady) return;
+    audio.playbackRate = video.playbackRate;
+    audio.volume = video.volume;
+    audio.muted = video.muted;
+    syncAudioPosition();
+    try {{
+      await audio.play();
+    }} catch (error) {{
+      status.textContent = "Audio playback was blocked. Press play again to start both tracks.";
+      video.pause();
+    }}
+  }};
+
+  video.addEventListener("play", syncPlayback);
+  video.addEventListener("pause", () => audio.pause());
+  video.addEventListener("seeking", syncAudioPosition);
+  video.addEventListener("seeked", syncAudioPosition);
+  video.addEventListener("ratechange", () => {{
+    audio.playbackRate = video.playbackRate;
+  }});
+  video.addEventListener("volumechange", () => {{
+    audio.volume = video.volume;
+    audio.muted = video.muted;
+  }});
+  video.addEventListener("waiting", () => audio.pause());
+  video.addEventListener("playing", syncPlayback);
+  video.addEventListener("ended", () => audio.pause());
+
+  audio.addEventListener("loadedmetadata", () => {{
+    audioReady = true;
+    syncAudioPosition();
+    status.textContent = "Separate tracks loaded. Playback and seeking are synchronized.";
+    if (!video.paused) syncPlayback();
+  }});
+  audio.addEventListener("error", () => {{
+    status.textContent = "Audio track failed to load. Refresh the page to resolve fresh YouTube URLs.";
+    video.pause();
+  }});
+  video.addEventListener("error", () => {{
+    status.textContent = "Video track failed to load. Refresh the page to retry.";
+    audio.pause();
+  }});
+
+  syncTimer = window.setInterval(() => {{
+    if (video.paused || video.ended || !audioReady) return;
+    audio.playbackRate = video.playbackRate;
+    if (Math.abs(audio.currentTime - video.currentTime) > 0.35) {{
+      syncAudioPosition();
+    }}
+    if (audio.paused && !video.paused) syncPlayback();
+  }}, 500);
+
+  video.src = base + "video";
+  audio.src = base + "audio";
+  video.load();
+  audio.load();
+  window.addEventListener("pagehide", () => {{
+    if (syncTimer !== null) window.clearInterval(syncTimer);
+    audio.pause();
+    video.pause();
+  }});
+}})();
+</script>
+</body></html>"""
+    return web.Response(text=page, content_type="text/html")
+
+
 async def stream_youtube_video(request, youtube_url: str, video_id: str, start_seconds: float = None):
     """Stream a YouTube video using yt-dlp with full Range request support.
 
@@ -956,6 +1189,8 @@ routes = [
     web.get("/health", health_check),
     web.get("/sw.js", stream_cache_service_worker),
     web.get("/player/{id}/{file_name}", player_page),
+    web.get("/youtube/{video_id}", youtube_player_page),
+    web.get("/youtube/{video_id}/{track}", youtube_track_stream),
     web.get("/ready", readiness_check),
     web.get("/watch/{id}/{file_name}", media_streamer),
     web.get("/dl/{id}/{file_name}", media_streamer),
