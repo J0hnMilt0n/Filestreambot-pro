@@ -265,7 +265,7 @@ class YouTubeStreamer:
         """Avoid leaking proxy usernames/passwords in yt-dlp error messages."""
         import re
         return re.sub(
-            r"(?i)(https?|socks5h?)://[^/@\\s]+@",
+            r"(?i)(https?|socks5h?)://[^/@\s]+@",
             lambda match: match.group(1) + "://***@",
             value
         )
@@ -292,6 +292,7 @@ class YouTubeStreamer:
                 stdout, stderr = await asyncio.wait_for(
                     proc.communicate(), timeout=timeout
                 )
+                return_code = proc.returncode
             except asyncio.TimeoutError:
                 if proc and proc.returncode is None:
                     proc.kill()
