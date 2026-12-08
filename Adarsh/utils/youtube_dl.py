@@ -148,7 +148,6 @@ class YouTubeStreamer:
                     logger.warning("Cookie file %s is empty, ignoring", self.cookie_file)
                     return None
 
-                import http.cookiejar
                 test_jar = http.cookiejar.MozillaCookieJar()
                 test_jar.load(self.cookie_file, ignore_discard=True, ignore_expires=True)
                 if len(test_jar) == 0:
