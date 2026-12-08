@@ -336,7 +336,7 @@ async def media_streamer(request):
                 last_client_error = error
                 logger.error(
                     "Streaming client %s has an expired authorization; "
-                    "trying another bot client",
+                    "removing it and using YouTube fallback when available",
                     candidate_index
                 )
                 multi_clients.pop(candidate_index, None)
@@ -373,6 +373,24 @@ async def media_streamer(request):
                 )
             if isinstance(last_client_error, FIleNotFound):
                 raise FIleNotFound
+            if isinstance(last_client_error, FloodWaitError):
+                retry_after = min(
+                    (
+                        client_cooldown_remaining(telethon_clients[candidate])
+                        for candidate in candidates
+                        if candidate in telethon_clients
+                    ),
+                    default=max(int(getattr(last_client_error, "seconds", 1)), 1)
+                )
+                logger.warning(
+                    "All Telegram candidates were rate-limited for file %s; retry_after=%ss",
+                    file_id, retry_after
+                )
+                return web.Response(
+                    text="All Telegram streaming bots are temporarily rate-limited.",
+                    status=503,
+                    headers={"Retry-After": str(max(retry_after, 1))}
+                )
             logger.error(
                 "No connected Telegram bot could retrieve file %s; last error=%r",
                 file_id, last_client_error
