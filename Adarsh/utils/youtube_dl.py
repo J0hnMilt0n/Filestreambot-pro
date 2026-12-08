@@ -559,13 +559,13 @@ class YouTubeStreamer:
                 return {"kind": "url", "url": muxed[0]["url"]}
 
             video_formats = [
-                f for f in formats if f.get("url")
-                and f.get("vcodec") not in (None, "none")
+                f for f in formats
+                if f.get("vcodec") not in (None, "none")
                 and f.get("acodec") == "none"
             ]
             audio_formats = [
-                f for f in formats if f.get("url")
-                and f.get("acodec") not in (None, "none")
+                f for f in formats
+                if f.get("acodec") not in (None, "none")
                 and f.get("vcodec") == "none"
             ]
             if not video_formats or not audio_formats:
@@ -577,7 +577,9 @@ class YouTubeStreamer:
             video_url, audio_url = video_fmt.get("url"), audio_fmt.get("url")
             if not video_url or not audio_url:
                 # Resolve both selected DASH tracks in one yt-dlp invocation.
-                format_selector = f"{video_fmt.get('format_id')}+{audio_fmt.get('format_id')}"
+                if not video_fmt.get("format_id") or not audio_fmt.get("format_id"):
+                    raise RuntimeError("yt-dlp metadata omitted the selected audio/video format IDs")
+                format_selector = f"{video_fmt['format_id']}+{audio_fmt['format_id']}"
                 resolve_cmd, resolve_env = self._get_base_cmd()
                 resolve_cmd.extend(["-g", "-f", format_selector, url])
                 try:
@@ -618,8 +620,8 @@ class YouTubeStreamer:
             )
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-headers", headers, "-i", video_fmt["url"],
-                "-headers", headers, "-i", audio_fmt["url"],
+                "-headers", headers, "-i", video_url,
+                "-headers", headers, "-i", audio_url,
                 "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
             ]
             if ext == ".mp4":
