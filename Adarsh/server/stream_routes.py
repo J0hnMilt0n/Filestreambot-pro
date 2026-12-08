@@ -199,6 +199,16 @@ async def media_streamer(request):
             )
 
         if not multi_clients:
+            if youtube_id_param and is_youtube_url(youtube_id_param):
+                youtube_id = extract_youtube_id(youtube_id_param)
+                youtube_url = f"https://www.youtube.com/watch?v={youtube_id}"
+                logger.info(
+                    "No Telegram clients available for file %s; streaming YouTube fallback %s directly",
+                    file_id, youtube_id
+                )
+                return await stream_youtube_video(
+                    request, youtube_url, youtube_id, start_seconds=start_seconds
+                )
             return web.Response(
                 text="Telegram clients are unavailable",
                 status=503
