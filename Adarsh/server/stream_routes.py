@@ -626,9 +626,10 @@ async def youtube_track_stream(request):
         if request.headers.get(header_name):
             upstream_headers[header_name] = request.headers[header_name]
 
-    cookie_path = yt_streamer._prepare_cookies()
-    cookie_jar = load_aiohttp_cookie_jar(cookie_path)
-    yt_streamer._cleanup_cookies()
+    # Reuse the parsed cookie snapshot across browser byte-range requests;
+    # each request receives its own in-memory jar, while yt-dlp extraction
+    # continues to use private task-local files.
+    cookie_jar = yt_streamer.get_aiohttp_cookie_jar()
 
     import aiohttp
     timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_read=60)
