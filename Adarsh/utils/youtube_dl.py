@@ -485,6 +485,94 @@ class YouTubeStreamer:
             self._cleanup_cookies()
         return None
 
+    async def _run_ffmpeg(self, command: list, video_id: str, duration=None, timeout: int = 900):
+        """Run FFmpeg while reporting progress and retaining useful error output."""
+        # FFmpeg writes machine-readable progress to stdout; stderr remains for errors.
+        command = list(command)
+        command[1:1] = ["-progress", "pipe:1", "-nostats", "-stats_period", "5"]
+        logger.info(
+            "Starting FFmpeg A/V merge for %s (timeout=%ss, expected_duration=%s)",
+            video_id, timeout, duration
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stderr_tail = []
+
+        async def read_progress():
+            current = {}
+            while True:
+                raw = await proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode(errors="replace").strip()
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                current[key] = value
+                if key == "progress":
+                    elapsed = None
+                    raw_time = current.get("out_time_us") or current.get("out_time_ms")
+                    if raw_time:
+                        try:
+                            elapsed = int(raw_time) / 1_000_000
+                        except ValueError:
+                            pass
+                    speed = current.get("speed", "unknown")
+                    if duration and elapsed is not None and float(duration) > 0:
+                        percent = min(100.0, elapsed / float(duration) * 100)
+                        logger.info(
+                            "FFmpeg merge progress for %s: %.1f%% (media_time=%.1fs, speed=%s)",
+                            video_id, percent, elapsed, speed
+                        )
+                    elif elapsed is not None:
+                        logger.info(
+                            "FFmpeg merge progress for %s: media_time=%.1fs, speed=%s",
+                            video_id, elapsed, speed
+                        )
+                    else:
+                        logger.info("FFmpeg merge progress for %s: %s", video_id, value)
+                    current = {}
+
+        async def read_errors():
+            while True:
+                raw = await proc.stderr.readline()
+                if not raw:
+                    break
+                stderr_tail.append(raw.decode(errors="replace").rstrip())
+                if len(stderr_tail) > 40:
+                    del stderr_tail[:-40]
+
+        progress_task = asyncio.create_task(read_progress())
+        stderr_task = asyncio.create_task(read_errors())
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+            await asyncio.gather(progress_task, stderr_task)
+        except asyncio.TimeoutError:
+            logger.error("FFmpeg merge timed out for %s after %ss", video_id, timeout)
+            proc.kill()
+            await proc.wait()
+            await asyncio.gather(progress_task, stderr_task, return_exceptions=True)
+            raise
+        except Exception:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            await asyncio.gather(progress_task, stderr_task, return_exceptions=True)
+            raise
+
+        error_text = "\\n".join(stderr_tail)
+        if proc.returncode == 0:
+            logger.info("FFmpeg A/V merge process completed successfully for %s", video_id)
+        else:
+            logger.error(
+                "FFmpeg exited for %s with code %s; stderr tail: %s",
+                video_id, proc.returncode, error_text[-2000:] or "<empty>"
+            )
+        return proc.returncode, error_text
+
     async def get_playback_source(self, url: str) -> dict:
         """Resolve a browser-playable muxed URL or a cached FFmpeg-muxed file."""
         import tempfile
@@ -589,6 +677,13 @@ class YouTubeStreamer:
             audio_formats.sort(key=lambda f: (f.get("abr") or 0, f.get("tbr") or 0), reverse=True)
             video_fmt, audio_fmt = video_formats[0], audio_formats[0]
             video_url, audio_url = video_fmt.get("url"), audio_fmt.get("url")
+            logger.info(
+                "Selected YouTube tracks for %s: video_format=%s video_codec=%s height=%s; "
+                "audio_format=%s audio_codec=%s bitrate=%s",
+                video_id, video_fmt.get("format_id"), video_fmt.get("vcodec"),
+                video_fmt.get("height"), audio_fmt.get("format_id"),
+                audio_fmt.get("acodec"), audio_fmt.get("abr")
+            )
             format_selector = None
             if video_fmt.get("format_id") and audio_fmt.get("format_id"):
                 format_selector = f"{video_fmt['format_id']}+{audio_fmt['format_id']}"
@@ -636,20 +731,18 @@ class YouTubeStreamer:
             )
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-headers", headers, "-i", video_url,
-                "-headers", headers, "-i", audio_url,
+                "-headers", headers, "-rw_timeout", "120000000", "-i", video_url,
+                "-headers", headers, "-rw_timeout", "120000000", "-i", audio_url,
                 "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
             ]
             if ext == ".mp4":
                 cmd.extend(["-movflags", "+faststart"])
             cmd.extend(["-f", {".mp4": "mp4", ".webm": "webm", ".mkv": "matroska"}[ext], temp_path])
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                return_code, error_text = await self._run_ffmpeg(
+                    cmd, video_id, duration=info.get("duration"), timeout=900
                 )
-                _, err = await asyncio.wait_for(proc.communicate(), timeout=900)
-                if proc.returncode != 0:
-                    error_text = err.decode(errors="replace")
+                if return_code != 0:
                     expired_markers = ("403", "forbidden", "expired", "410 gone")
                     if format_selector and any(marker in error_text.lower() for marker in expired_markers):
                         # A signed DASH URL may expire between metadata extraction
@@ -670,12 +763,11 @@ class YouTubeStreamer:
                         second_input = cmd.index("-i", first_input + 1) + 1
                         cmd[first_input] = fresh_urls[0]
                         cmd[second_input] = fresh_urls[1]
-                        proc = await asyncio.create_subprocess_exec(
-                            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+                        return_code, error_text = await self._run_ffmpeg(
+                            cmd, video_id, duration=info.get("duration"), timeout=900
                         )
-                        _, err = await asyncio.wait_for(proc.communicate(), timeout=900)
-                    if proc.returncode != 0:
-                        raise RuntimeError(err.decode(errors="replace")[-1500:] or "FFmpeg mux failed")
+                    if return_code != 0:
+                        raise RuntimeError(error_text[-1500:] or "FFmpeg mux failed")
                 if not os.path.isfile(temp_path) or os.path.getsize(temp_path) == 0:
                     raise RuntimeError("FFmpeg completed without producing a media file")
                 os.replace(temp_path, final_path)
