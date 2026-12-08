@@ -652,7 +652,37 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         # of this exact selected media object.
         async with aiohttp.ClientSession(timeout=timeout, connector=connector, cookie_jar=cookie_jar) as session:
             async with session.head(stream_url, headers=headers_upstream) as resp:
-                if resp.status in (200, 206):
+                if resp.status in (403, 410):
+                    # The signed URL expired between extraction and playback.
+                    # Refresh metadata once before committing response headers.
+                    logger.info("YouTube HEAD returned %s; refreshing extraction once", resp.status)
+                    yt_streamer._info_cache.pop(video_id, None)
+                    yt_streamer._stream_url_cache.pop(
+                        f"{video_id}:best[acodec!=none][vcodec!=none]", None
+                    )
+                    playback = await yt_streamer.get_playback_source(youtube_url)
+                    if playback.get("kind") == "file":
+                        path = playback["path"]
+                        return web.FileResponse(
+                            path,
+                            headers={
+                                "Content-Disposition": f'inline; filename="youtube_{video_id}{Path(path).suffix}"',
+                                "Cache-Control": "public, max-age=3600",
+                                "Access-Control-Allow-Origin": "*",
+                                "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+                            },
+                        )
+                    stream_url = playback.get("url")
+                    if not stream_url:
+                        return web.Response(text="Unable to refresh expired YouTube stream URL", status=502)
+                    async with session.head(stream_url, headers=headers_upstream) as retry_resp:
+                        if retry_resp.status not in (200, 206):
+                            return web.Response(text=f"YouTube stream URL refresh failed: HTTP {retry_resp.status}", status=502)
+                        cl = retry_resp.headers.get("Content-Length")
+                        if cl:
+                            content_length = int(cl)
+                        upstream_content_type = retry_resp.headers.get("Content-Type", upstream_content_type).split(";", 1)[0]
+                elif resp.status in (200, 206):
                     cl = resp.headers.get("Content-Length")
                     if cl:
                         content_length = int(cl)
@@ -663,6 +693,8 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
                             content_length = int(cr.split("/")[-1])
                         except (ValueError, IndexError):
                             pass
+                else:
+                    logger.warning("YouTube upstream HEAD failed: HTTP %s", resp.status)
 
         # Now prepare response headers
         response_headers = {
