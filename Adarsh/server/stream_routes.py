@@ -1150,16 +1150,6 @@ async def stream_youtube_video(request, youtube_url: str, video_id: str, start_s
         )
 
 
-async def youtube_muxed_stream(request):
-    """Serve one browser-native A/V stream for the LMS YouTube fallback."""
-    video_id = request.match_info.get("video_id", "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
-        return web.Response(text="Invalid YouTube video ID", status=400)
-
-    youtube_url = f"https://www.youtube.com/watch?v={video_id}"
-    return await stream_youtube_video(request, youtube_url, video_id)
-
-
 async def player_page(request):
     """Serve Telegram media first, then fall back to synchronized YouTube tracks."""
     file_name = unquote(request.match_info.get("file_name", "")).replace("+", " ")
@@ -1463,8 +1453,6 @@ routes = [
     web.get("/sw.js", stream_cache_service_worker),
     web.get("/player/{id}/{file_name}", player_page),
     web.get("/youtube/{video_id}", youtube_player_page),
-    # Register the muxed stream route before the generic track route.
-    web.get("/youtube/{video_id}/stream", youtube_muxed_stream),
     web.get("/youtube/{video_id}/{track}", youtube_track_stream),
     web.get("/ready", readiness_check),
     web.get("/watch/{id}/{file_name}", media_streamer),
