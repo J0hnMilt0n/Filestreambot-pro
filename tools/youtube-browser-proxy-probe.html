@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YouTube browser relay probe</title>
+<style>
+body{font:16px system-ui,sans-serif;max-width:760px;margin:32px auto;padding:0 16px;background:#101827;color:#edf2f7}
+h1{font-size:1.5rem}p{line-height:1.5;color:#cbd5e1}
+button{padding:10px 16px;border:0;border-radius:8px;background:#f97316;color:#111827;font-weight:700;cursor:pointer}
+input{box-sizing:border-box;width:100%;padding:12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#fff;margin:8px 0 12px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0b1220;border:1px solid #334155;border-radius:8px;padding:12px;min-height:100px}
+.small{font-size:.9rem;color:#94a3b8}
+</style>
+</head>
+<body>
+<h1>YouTube browser-relay feasibility test</h1>
+<p>This page tests whether this browser can read YouTube responses using cross-origin fetch. It does not proxy traffic or send your entered URL to any server.</p>
+<button id="run">Test YouTube CORS access</button>
+<h2>Optional: test a signed googlevideo media URL</h2>
+<p class="small">Paste a temporary media URL obtained from your own yt-dlp test. It stays in this page and is fetched directly by your browser. Do not share the URL; it may contain temporary access tokens.</p>
+<input id="mediaUrl" type="url" placeholder="https://...googlevideo.com/...">
+<button id="testMedia">Test one-byte media range</button>
+<pre id="output">Ready. Run the YouTube CORS test first.</pre>
+<script>
+(() => {
+  const output = document.getElementById("output");
+  const log = (value) => { output.textContent += "\n" + value; };
+  document.getElementById("run").addEventListener("click", async () => {
+    output.textContent = "Testing browser fetch to YouTube…";
+    for (const url of ["https://www.youtube.com/robots.txt", "https://www.youtube.com/iframe_api"]) {
+      try {
+        const response = await fetch(url, {method:"GET",mode:"cors",credentials:"omit",cache:"no-store"});
+        log(url + " → readable response; HTTP " + response.status);
+        log("Access-Control-Allow-Origin: " + (response.headers.get("access-control-allow-origin") || "(not exposed)"));
+        await response.body?.cancel();
+      } catch (error) {
+        log(url + " → BLOCKED: " + (error?.message || String(error)));
+      }
+    }
+    log("A blocked fetch means this browser cannot act as a generic HTTP relay for that endpoint.");
+  });
+  document.getElementById("testMedia").addEventListener("click", async () => {
+    const raw = document.getElementById("mediaUrl").value.trim();
+    let parsed;
+    try { parsed = new URL(raw); } catch (_) { output.textContent = "Enter a valid HTTPS media URL."; return; }
+    if (parsed.protocol !== "https:" || !(parsed.hostname === "googlevideo.com" || parsed.hostname.endsWith(".googlevideo.com"))) {
+      output.textContent = "Only HTTPS googlevideo.com media URLs are accepted."; return;
+    }
+    output.textContent = "Testing one-byte range directly from this browser…";
+    try {
+      const response = await fetch(parsed.href, {method:"GET",mode:"cors",credentials:"omit",cache:"no-store",headers:{"Range":"bytes=0-0"}});
+      log("Readable response; HTTP " + response.status);
+      log("Content-Range: " + (response.headers.get("content-range") || "(not exposed)"));
+      log("Accept-Ranges: " + (response.headers.get("accept-ranges") || "(not exposed)"));
+      await response.body?.cancel();
+    } catch (error) {
+      log("BLOCKED: " + (error?.message || String(error)));
+      log("The browser cannot read this media response through fetch; a WebSocket relay cannot bypass this CORS restriction.");
+    }
+  });
+})();
+</script>
+</body>
+</html>
