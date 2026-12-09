@@ -94,6 +94,14 @@ class YouTubeStreamer:
 
     def __init__(self):
         self.yt_dlp_path = "yt-dlp"
+        self.disabled = os.getenv("DISABLE_YT_DLP", "false").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        if self.disabled:
+            logger.warning(
+                "YouTube yt-dlp streaming is disabled by DISABLE_YT_DLP; "
+                "Telegram media streaming remains enabled"
+            )
         self._ffmpeg_checked = False
         self._has_ffmpeg = False
         self._deno_checked = False
@@ -129,6 +137,14 @@ class YouTubeStreamer:
         # Track Invidious failures to skip if consistently failing
         self._invidious_failures = 0
         self._invidious_skip_threshold = 3  # Skip Invidious after 3 consecutive failures
+
+    def _ensure_enabled(self):
+        """Fail fast when YouTube extraction/streaming is disabled by deployment config."""
+        if self.disabled:
+            raise RuntimeError(
+                "YouTube streaming is disabled by DISABLE_YT_DLP; "
+                "use the YouTube iframe player instead"
+            )
 
     def _prepare_cookies(self) -> Optional[str]:
         """Create a private cookie snapshot for the current async request.
@@ -350,6 +366,7 @@ class YouTubeStreamer:
 
     async def _run_ytdlp(self, command, env, timeout: int = 60):
         """Run yt-dlp through the configured proxy pool with one-by-one failover."""
+        self._ensure_enabled()
         proxies = self._get_youtube_proxy_candidates()
         attempts = proxies if proxies else [(None, None)]
         failures = []
@@ -595,6 +612,7 @@ class YouTubeStreamer:
 
     async def get_video_info(self, url: str) -> dict:
         """Extract and cache yt-dlp metadata, with at most one cookie fallback."""
+        self._ensure_enabled()
         import json
         video_id = self._extract_video_id(url)
         cached = self._info_cache.get(video_id)
@@ -673,6 +691,7 @@ class YouTubeStreamer:
 
     async def get_stream_url(self, url: str, quality: str = "best[acodec!=none][vcodec!=none]") -> Optional[str]:
         """Return one muxed A/V URL; separate tracks are handled by get_playback_source."""
+        self._ensure_enabled()
         video_id = self._extract_video_id(url)
         cache_key = f"{video_id}:{quality}"
         cached = self._stream_url_cache.get(cache_key)
@@ -715,6 +734,7 @@ class YouTubeStreamer:
 
     async def get_separate_track_sources(self, url: str, refresh: bool = False) -> dict:
         """Resolve browser-compatible video-only and audio-only URLs for synchronized playback."""
+        self._ensure_enabled()
         video_id = self._extract_video_id(url)
         loop = asyncio.get_running_loop()
         if refresh:
@@ -938,6 +958,7 @@ class YouTubeStreamer:
 
     async def get_playback_source(self, url: str) -> dict:
         """Resolve a browser-playable muxed URL or a cached FFmpeg-muxed file."""
+        self._ensure_enabled()
         import tempfile
         import time
 
@@ -1163,6 +1184,7 @@ class YouTubeStreamer:
         quality: str = "best[acodec!=none][vcodec!=none]"
     ) -> AsyncGenerator[bytes, None]:
         """Stream video content by proxying direct URL from yt-dlp."""
+        self._ensure_enabled()
         
         try:
             # Get direct stream URL
