@@ -201,7 +201,7 @@ class YouTubeProxyPool:
             semaphore = asyncio.Semaphore(self._concurrency)
             known_cursor = self._collection.find(
                 {"proxy_id": {"$in": [item["proxy_id"] for item in candidates]}},
-                {"proxy_id": 1, "last_checked": 1},
+                {"proxy_id": 1, "last_checked": 1, "status": 1},
             )
             known = {
                 item["proxy_id"]: item
