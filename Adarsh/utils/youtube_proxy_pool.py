@@ -249,7 +249,7 @@ class YouTubeProxyPool:
                     },
                 }
                 if ok:
-                    update["last_network_success"] = now
+                    update["last_ytdlp_success"] = now
                     update["last_error"] = None
                     await self._collection.update_one(
                         {"proxy_id": candidate["proxy_id"]},
