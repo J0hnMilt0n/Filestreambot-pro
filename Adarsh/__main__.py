@@ -27,6 +27,7 @@ from .bot.clients import initialize_clients
 from .vars import Var
 from .server import web_server
 from .utils.keepalive import ping_server
+from .utils.youtube_proxy_pool import start_youtube_proxy_pool, stop_youtube_proxy_pool
 
 # Log masked token for verification (first 10 chars + last 4)
 if Var.BOT_TOKEN:
@@ -160,6 +161,13 @@ async def start_services():
         )
 
         await site.start()
+
+        # Maintain a fresh YouTube proxy pool independently of playback.
+        # Telegram streaming continues if MongoDB or the proxy source is unavailable.
+        try:
+            await start_youtube_proxy_pool(Var.DATABASE_URL, Var.name)
+        except Exception:
+            logger.exception("Dynamic YouTube proxy pool could not start; configured proxy fallback remains available")
 
         print("----------------------------- DONE -----------------------------")
         print()
@@ -295,6 +303,12 @@ async def start_services():
     finally:
 
         logging.info("Shutting down services...")
+
+        try:
+            await stop_youtube_proxy_pool()
+        except Exception:
+            logging.exception("YouTube proxy pool shutdown failed")
+
 
         if bot_init_task and not bot_init_task.done():
             bot_init_task.cancel()
