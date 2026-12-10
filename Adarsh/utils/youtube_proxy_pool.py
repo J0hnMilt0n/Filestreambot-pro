@@ -27,7 +27,7 @@ YOUTUBE_HEALTH_URL = "https://www.youtube.com/robots.txt"
 class YouTubeProxyPool:
     def __init__(self, mongo_uri: str, database_name: str):
         self._client = motor.motor_asyncio.AsyncIOMotorClient(
-            mongo_uri, serverSelectionTimeoutMS=5000
+            mongo_uri, serverSelectionTimeoutMS=5000, tz_aware=True
         )
         self._collection = self._client[database_name].youtube_proxies
         self._task: Optional[asyncio.Task] = None
@@ -153,13 +153,18 @@ class YouTubeProxyPool:
             semaphore = asyncio.Semaphore(self._concurrency)
             timeout = aiohttp.ClientTimeout(total=12, connect=8)
             connector = aiohttp.TCPConnector(limit=self._concurrency, ttl_dns_cache=60)
+            known_cursor = self._collection.find(
+                {"proxy_id": {"$in": [item["proxy_id"] for item in candidates]}},
+                {"proxy_id": 1, "last_checked": 1},
+            )
+            known = {
+                item["proxy_id"]: item
+                async for item in known_cursor
+            }
             async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
                 checks = []
                 for candidate in candidates:
-                    existing = await self._collection.find_one(
-                        {"proxy_id": candidate["proxy_id"]},
-                        {"last_checked": 1},
-                    )
+                    existing = known.get(candidate["proxy_id"])
                     if existing and existing.get("last_checked") and existing["last_checked"] > stale_before:
                         await self._collection.update_one(
                             {"proxy_id": candidate["proxy_id"]},
