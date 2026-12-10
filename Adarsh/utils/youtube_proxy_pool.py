@@ -21,7 +21,7 @@ DEFAULT_SOURCE = (
     "https://cdn.jsdelivr.net/gh/ProxyScrape/free-proxy-list@main/"
     "proxies/protocols/https/data.json"
 )
-YOUTUBE_HEALTH_URL = "https://www.youtube.com/robots.txt"
+DEFAULT_TEST_VIDEO_URL = "https://www.youtube.com/watch?v=BaW_jenozKc"
 
 
 class YouTubeProxyPool:
@@ -37,6 +37,8 @@ class YouTubeProxyPool:
         self._max_candidates = max(10, min(500, int(os.getenv("YOUTUBE_PROXY_SCAN_LIMIT", "150"))))
         self._concurrency = max(1, min(50, int(os.getenv("YOUTUBE_PROXY_SCAN_CONCURRENCY", "20"))))
         self._source_url = os.getenv("YOUTUBE_PROXY_SOURCE_URL", DEFAULT_SOURCE).strip()
+        self._test_video_url = os.getenv("YOUTUBE_PROXY_TEST_VIDEO_URL", DEFAULT_TEST_VIDEO_URL).strip()
+        self._yt_dlp_path = os.getenv("YT_DLP_PATH", "yt-dlp").strip() or "yt-dlp"
 
     async def start(self):
         """Create indexes and launch the independent refresh loop."""
@@ -118,27 +120,73 @@ class YouTubeProxyPool:
             })
         return candidates[: self._max_candidates]
 
-    async def _check_proxy(self, session, candidate, semaphore):
+    async def _check_proxy(self, candidate, semaphore):
+        """Validate a candidate with a real, lightweight yt-dlp extraction."""
         proxy_url = candidate["proxy_url"]
         async with semaphore:
             started = time.monotonic()
+            process = None
             try:
-                async with session.get(
-                    YOUTUBE_HEALTH_URL,
-                    proxy=proxy_url,
-                    allow_redirects=False,
-                    timeout=aiohttp.ClientTimeout(total=10, connect=7, sock_read=5),
-                ) as response:
-                    # Read a small amount to ensure the tunnel is usable.
-                    if response.status != 200:
-                        raise RuntimeError(f"YouTube returned HTTP {response.status}")
-                    await response.content.read(1024)
+                env = os.environ.copy()
+                deno_path = "/root/.deno/bin"
+                if deno_path not in env.get("PATH", ""):
+                    env["PATH"] = deno_path + ":" + env.get("PATH", "")
+                for path in ("/usr/local/bin", "/usr/bin", "/opt/deno"):
+                    if path not in env.get("PATH", ""):
+                        env["PATH"] = path + ":" + env.get("PATH", "")
+
+                command = [
+                    self._yt_dlp_path,
+                    "--ignore-config",
+                    "--no-warnings",
+                    "--no-playlist",
+                    "--simulate",
+                    "--dump-single-json",
+                    "--socket-timeout", "12",
+                    "--retries", "0",
+                    "--extractor-retries", "0",
+                    "--remote-components", "ejs:github",
+                    "--age-limit", "99",
+                    "--referer", "https://www.youtube.com/",
+                    "--proxy", proxy_url,
+                    self._test_video_url,
+                ]
+                process = await asyncio.create_subprocess_exec(
+                    *command,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+                if process.returncode != 0:
+                    detail = stderr.decode("utf-8", errors="replace")[-500:]
+                    detail = self._redact_proxy_text(detail)
+                    raise RuntimeError(detail or f"yt-dlp exited with code {process.returncode}")
+
+                import json
+                metadata = json.loads(stdout.decode("utf-8", errors="replace"))
+                if not isinstance(metadata, dict) or not metadata.get("id") or not metadata.get("formats"):
+                    raise RuntimeError("yt-dlp returned incomplete video metadata")
+
                 latency_ms = int((time.monotonic() - started) * 1000)
                 return candidate, True, latency_ms, None
             except asyncio.CancelledError:
+                if process and process.returncode is None:
+                    process.kill()
+                    await process.wait()
                 raise
+            except asyncio.TimeoutError:
+                if process and process.returncode is None:
+                    process.kill()
+                    await process.wait()
+                return candidate, False, int((time.monotonic() - started) * 1000), "yt-dlp probe timed out"
             except Exception as exc:
-                return candidate, False, int((time.monotonic() - started) * 1000), type(exc).__name__
+                return candidate, False, int((time.monotonic() - started) * 1000), str(exc)[:300]
+
+    @staticmethod
+    def _redact_proxy_text(value: str) -> str:
+        import re
+        return re.sub(r"(?i)(https?|socks5h?)://[^/@\\s]+@", r"\\1://***@", value)
 
     async def refresh(self):
         async with self._scan_lock:
@@ -151,8 +199,6 @@ class YouTubeProxyPool:
             # Refresh new entries and entries not checked in the previous 20 min.
             stale_before = now - timedelta(minutes=20)
             semaphore = asyncio.Semaphore(self._concurrency)
-            timeout = aiohttp.ClientTimeout(total=12, connect=8)
-            connector = aiohttp.TCPConnector(limit=self._concurrency, ttl_dns_cache=60)
             known_cursor = self._collection.find(
                 {"proxy_id": {"$in": [item["proxy_id"] for item in candidates]}},
                 {"proxy_id": 1, "last_checked": 1},
@@ -161,22 +207,21 @@ class YouTubeProxyPool:
                 item["proxy_id"]: item
                 async for item in known_cursor
             }
-            async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-                checks = []
-                for candidate in candidates:
-                    existing = known.get(candidate["proxy_id"])
-                    if existing and existing.get("last_checked") and existing["last_checked"] > stale_before:
-                        await self._collection.update_one(
-                            {"proxy_id": candidate["proxy_id"]},
-                            {"$set": {"last_seen": now, "source_metadata": {
-                                key: value for key, value in candidate.items()
-                                if key not in ("proxy_id", "proxy_url")
-                            }}},
-                        )
-                        continue
-                    checks.append(self._check_proxy(session, candidate, semaphore))
+            checks = []
+            for candidate in candidates:
+                existing = known.get(candidate["proxy_id"])
+                if existing and existing.get("last_checked") and existing["last_checked"] > stale_before:
+                    await self._collection.update_one(
+                        {"proxy_id": candidate["proxy_id"]},
+                        {"$set": {"last_seen": now, "source_metadata": {
+                            key: value for key, value in candidate.items()
+                            if key not in ("proxy_id", "proxy_url")
+                        }}},
+                    )
+                    continue
+                checks.append(self._check_proxy(candidate, semaphore))
 
-                results = await asyncio.gather(*checks, return_exceptions=True)
+            results = await asyncio.gather(*checks, return_exceptions=True)
             checked = healthy = 0
             for result in results:
                 if isinstance(result, Exception):
@@ -222,7 +267,7 @@ class YouTubeProxyPool:
                         upsert=True,
                     )
             logger.info(
-                "YouTube proxy pool refresh complete: source=%s checked=%s network_ok=%s",
+                "YouTube proxy pool yt-dlp validation complete: source=%s checked=%s extraction_ok=%s",
                 len(candidates), checked, healthy,
             )
 
