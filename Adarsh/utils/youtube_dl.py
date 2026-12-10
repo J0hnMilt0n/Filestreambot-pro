@@ -147,6 +147,8 @@ class YouTubeStreamer:
             )
 
     def _prepare_cookies(self) -> Optional[str]:
+        if os.getenv("DENY_COOKIES") == "true":
+            return
         """Create a private cookie snapshot for the current async request.
 
         yt-dlp can rewrite its cookie input after extraction. Per-task snapshots
