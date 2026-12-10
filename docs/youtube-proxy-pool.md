@@ -24,7 +24,7 @@ The application already uses `DATABASE_URL` for MongoDB user data. The proxy man
 | --- | --- | --- |
 | `YOUTUBE_PROXY_REFRESH_SECONDS` | `1800` | Background refresh interval (minimum 5 minutes) |
 | `YOUTUBE_PROXY_SCAN_LIMIT` | `150` | Maximum candidates considered per refresh |
-| `YOUTUBE_PROXY_SCAN_CONCURRENCY` | `20` | Concurrent HTTPS reachability checks |
+| `YOUTUBE_PROXY_SCAN_CONCURRENCY` | `20` | Concurrent yt-dlp extraction probes |
 | `YOUTUBE_PROXY_SOURCE_URL` | ProxyScrape HTTPS-capable HTTP JSON list | Override the candidate-list source |
 | `YOUTUBE_PROXY_TEST_VIDEO_URL` | `https://www.youtube.com/watch?v=BaW_jenozKc` | Public video used for background yt-dlp extraction checks |
 | `YT_DLP_PATH` | `yt-dlp` | yt-dlp executable used by the background validator |
