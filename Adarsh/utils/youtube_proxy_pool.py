@@ -186,7 +186,7 @@ class YouTubeProxyPool:
     @staticmethod
     def _redact_proxy_text(value: str) -> str:
         import re
-        return re.sub(r"(?i)(https?|socks5h?)://[^/@\\s]+@", r"\\1://***@", value)
+        return re.sub(r"(?i)(https?|socks5h?)://[^/@\s]+@", r"\1://***@", value)
 
     async def refresh(self):
         async with self._scan_lock:
@@ -210,7 +210,8 @@ class YouTubeProxyPool:
             checks = []
             for candidate in candidates:
                 existing = known.get(candidate["proxy_id"])
-                if existing and existing.get("last_checked") and existing["last_checked"] > stale_before:
+                if (existing and existing.get("status") == "yt_dlp_ok"
+                        and existing.get("last_checked") and existing["last_checked"] > stale_before):
                     await self._collection.update_one(
                         {"proxy_id": candidate["proxy_id"]},
                         {"$set": {"last_seen": now, "source_metadata": {
@@ -237,7 +238,7 @@ class YouTubeProxyPool:
                     "last_seen": now,
                     "last_checked": now,
                     "latency_ms": latency_ms,
-                    "status": "network_ok" if ok else "dead",
+                    "status": "yt_dlp_ok" if ok else "dead",
                     "score": score,
                     "source": "proxyscrape",
                     "source_metadata": {
@@ -275,7 +276,7 @@ class YouTubeProxyPool:
         now = datetime.now(timezone.utc)
         fresh_after = now - timedelta(minutes=25)
         cursor = self._collection.find({
-            "status": "network_ok",
+            "status": "yt_dlp_ok",
             "last_checked": {"$gte": fresh_after},
             "$or": [{"cooldown_until": {"$exists": False}}, {"cooldown_until": {"$lte": now}}],
         }).sort([("score", -1), ("latency_ms", 1)]).limit(limit)
