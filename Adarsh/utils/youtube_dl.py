@@ -292,7 +292,7 @@ class YouTubeStreamer:
         
         cmd = [
             self.yt_dlp_path,
-            "--no-check-certificates",
+            # Keep TLS certificate verification enabled: public proxy candidates must not be able to MITM YouTube cookies.
             "--no-warnings",
             "--ignore-errors",
             "--extractor-retries", "3",
