@@ -40,3 +40,18 @@ Records include a stable hash ID, proxy URL, source metadata, status, measured l
 These are public, unauthenticated proxies. They are untrusted, often short-lived, and may be slow or already blocked by YouTube. Never add private credentials to the source list. TLS certificate verification remains enabled for yt-dlp and aiohttp requests so a proxy cannot silently impersonate YouTube and read cookie traffic.
 
 The background validator runs yt-dlp itself, so a proxy is admitted only when YouTube metadata extraction succeeds for the configured test video. This is a stronger signal than a basic HTTPS reachability check, but it still cannot guarantee every future video or playback request will work. Runtime extraction results continue to update proxy health. If every candidate fails, the existing configured fallback is retained; if no proxy is configured, the existing direct-connection fallback remains.
+
+
+## Check which proxy is fastest
+
+Run the report from the repository root on a machine that has the project's dependencies installed and can reach the same MongoDB database:
+
+```bash
+python -m Adarsh.utils.youtube_proxy_report
+```
+
+It reads `DATABASE_URL` and the existing `name` database-name variable (default: `file2linkbot`). The report ranks yt-dlp-healthy proxies first, then by measured yt-dlp metadata-extraction latency (lower is faster), with observed runtime success rate as a tie-breaker. It prints each proxy's status, latency, runtime successes/failures, country and last validation time.
+
+The playback selector uses the same ordering: lowest recent extraction latency first, then runtime success rate. A proxy with no runtime attempts has no runtime success-rate sample and is not treated as having a measured 100% success rate.
+
+**Important:** the latency is time to complete yt-dlp metadata extraction through the proxy, not ping time or sustained video throughput. A proxy may extract metadata quickly but still deliver media slowly. The report deliberately does not label this as playback speed because the current streamer does not yet record per-proxy media throughput.
