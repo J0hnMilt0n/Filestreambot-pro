@@ -273,14 +273,85 @@ class YouTubeProxyPool:
             )
 
     async def get_candidates(self, limit=8):
+        """Return fresh proxies ranked by extraction latency, then runtime reliability."""
         now = datetime.now(timezone.utc)
         fresh_after = now - timedelta(minutes=25)
-        cursor = self._collection.find({
-            "status": "yt_dlp_ok",
-            "last_checked": {"$gte": fresh_after},
-            "$or": [{"cooldown_until": {"$exists": False}}, {"cooldown_until": {"$lte": now}}],
-        }).sort([("score", -1), ("latency_ms", 1)]).limit(limit)
-        return await cursor.to_list(length=limit)
+        pipeline = [
+            {"$match": {
+                "status": "yt_dlp_ok",
+                "last_checked": {"$gte": fresh_after},
+                "$or": [
+                    {"cooldown_until": {"$exists": False}},
+                    {"cooldown_until": {"$lte": now}},
+                ],
+            }},
+            {"$addFields": {
+                "_runtime_attempts": {
+                    "$add": [
+                        {"$ifNull": ["$success_count", 0]},
+                        {"$ifNull": ["$failure_count", 0]},
+                    ]
+                }
+            }},
+            {"$addFields": {
+                "runtime_success_rate": {
+                    "$cond": [
+                        {"$gt": ["$_runtime_attempts", 0]},
+                        {"$divide": [
+                            {"$ifNull": ["$success_count", 0]},
+                            "$_runtime_attempts",
+                        ]},
+                        None,
+                    ]
+                }
+            }},
+            {"$sort": {"latency_ms": 1, "runtime_success_rate": -1, "score": -1}},
+            {"$limit": max(1, min(100, int(limit)))},
+            {"$project": {"_runtime_attempts": 0}},
+        ]
+        return await self._collection.aggregate(pipeline).to_list(length=max(1, min(100, int(limit))))
+
+    async def get_performance_report(self, limit=25):
+        """Return a readable ranking based on measured yt-dlp latency and runtime outcomes."""
+        cursor = self._collection.find(
+            {},
+            {
+                "_id": 0,
+                "proxy_url": 1,
+                "country": 1,
+                "country_code": 1,
+                "status": 1,
+                "latency_ms": 1,
+                "score": 1,
+                "success_count": 1,
+                "failure_count": 1,
+                "runtime_failures": 1,
+                "last_checked": 1,
+                "last_ytdlp_success": 1,
+                "last_network_success": 1,
+                "last_success": 1,
+                "cooldown_until": 1,
+                "last_error": 1,
+            },
+        ).sort([("latency_ms", 1)]).limit(max(1, min(500, int(limit))))
+
+        records = await cursor.to_list(length=max(1, min(500, int(limit))))
+        for record in records:
+            successes = int(record.get("success_count") or 0)
+            failures = int(record.get("failure_count") or 0)
+            attempts = successes + failures
+            record["runtime_attempts"] = attempts
+            record["runtime_success_rate"] = (
+                round(successes / attempts * 100, 1) if attempts else None
+            )
+        # Healthy candidates first, then fastest measured extraction, then runtime reliability.
+        records.sort(key=lambda item: (
+            item.get("status") != "yt_dlp_ok",
+            item.get("latency_ms") is None,
+            item.get("latency_ms") if item.get("latency_ms") is not None else float("inf"),
+            -(item.get("runtime_success_rate") or -1),
+        ))
+        return records
 
     async def record_result(self, proxy_url: str, success: bool, error: Optional[str] = None):
         if not proxy_url:
