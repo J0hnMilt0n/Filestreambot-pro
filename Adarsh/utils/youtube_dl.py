@@ -330,7 +330,7 @@ class YouTubeStreamer:
             try:
                 parsed = urlsplit(proxy_url)
                 valid = (
-                    parsed.scheme.lower() in ("http", "https", "socks5", "socks5h")
+                    parsed.scheme.lower() in ("http", "https", "socks4", "socks5", "socks5h")
                     and bool(parsed.hostname)
                     and parsed.port is not None
                 )
