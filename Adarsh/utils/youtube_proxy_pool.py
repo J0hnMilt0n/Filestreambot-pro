@@ -238,6 +238,8 @@ class YouTubeProxyPool:
                     "last_seen": now,
                     "last_checked": now,
                     "latency_ms": latency_ms,
+                    "country": candidate.get("country"),
+                    "country_code": candidate.get("country_code"),
                     "status": "yt_dlp_ok" if ok else "dead",
                     "score": score,
                     "source": "proxyscrape",
@@ -349,7 +351,7 @@ class YouTubeProxyPool:
             item.get("status") != "yt_dlp_ok",
             item.get("latency_ms") is None,
             item.get("latency_ms") if item.get("latency_ms") is not None else float("inf"),
-            -(item.get("runtime_success_rate") or -1),
+            -(item.get("runtime_success_rate") if item.get("runtime_success_rate") is not None else -1),
         ))
         return records
 
