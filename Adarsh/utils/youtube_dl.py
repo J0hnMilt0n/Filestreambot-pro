@@ -318,11 +318,23 @@ class YouTubeStreamer:
         
         return cmd, env
 
-    def _get_youtube_proxy_candidates(self):
-        """Return configured YouTube proxies, primary first, excluding cooldowns."""
+    async def _get_youtube_proxy_candidates(self):
+        """Return fresh MongoDB-validated proxies first, then configured fallbacks."""
         from urllib.parse import urlsplit
 
         configured = []
+        try:
+            from Adarsh.utils.youtube_proxy_pool import get_youtube_proxy_pool
+            pool = get_youtube_proxy_pool()
+            if pool:
+                for item in await pool.get_candidates(limit=8):
+                    proxy_url = item.get("proxy_url")
+                    if proxy_url:
+                        configured.append((f"mongodb:{item.get('proxy_id', '')[:10]}", proxy_url))
+        except Exception:
+            logger.warning("Unable to read dynamic YouTube proxy pool; using configured fallbacks", exc_info=True)
+
+        # Keep the old environment variables as a migration fallback only.
         for env_name in ("YOUTUBE_PROXY_1", "YOUTUBE_PROXY_2"):
             proxy_url = os.getenv(env_name, "").strip()
             if not proxy_url:
@@ -350,8 +362,8 @@ class YouTubeStreamer:
             item for item in configured
             if self._youtube_proxy_cooldowns.get(item[0], 0) <= now
         ]
-        # If every proxy is cooling down, allow a fresh attempt rather than
-        # leaving YouTube extraction disabled.
+        # If all local fallbacks are cooling down, still allow the dynamic
+        # pool's database cooldown filter to supply candidates on the next call.
         return available or configured
 
     @staticmethod
@@ -367,7 +379,7 @@ class YouTubeStreamer:
     async def _run_ytdlp(self, command, env, timeout: int = 60):
         """Run yt-dlp through the configured proxy pool with one-by-one failover."""
         self._ensure_enabled()
-        proxies = self._get_youtube_proxy_candidates()
+        proxies = await self._get_youtube_proxy_candidates()
         attempts = proxies if proxies else [(None, None)]
         failures = []
 
@@ -413,6 +425,14 @@ class YouTubeStreamer:
                     self._task_proxy_urls[task] = proxy_url
                 if env_name:
                     self._youtube_proxy_cooldowns.pop(env_name, None)
+                    if env_name.startswith("mongodb:"):
+                        try:
+                            from Adarsh.utils.youtube_proxy_pool import get_youtube_proxy_pool
+                            pool = get_youtube_proxy_pool()
+                            if pool:
+                                await pool.record_result(proxy_url, True)
+                        except Exception:
+                            logger.debug("Could not persist proxy success result", exc_info=True)
                     logger.info("YouTube extraction succeeded via %s", env_name)
                 return stdout, stderr, return_code
 
@@ -424,6 +444,14 @@ class YouTubeStreamer:
                 self._youtube_proxy_cooldowns[env_name] = (
                     asyncio.get_running_loop().time() + 300
                 )
+                if env_name.startswith("mongodb:"):
+                    try:
+                        from Adarsh.utils.youtube_proxy_pool import get_youtube_proxy_pool
+                        pool = get_youtube_proxy_pool()
+                        if pool:
+                            await pool.record_result(proxy_url, False, detail)
+                    except Exception:
+                        logger.debug("Could not persist proxy failure result", exc_info=True)
             if index < len(attempts):
                 logger.warning(
                     "YouTube extraction attempt %s/%s failed; trying the next configured route",
