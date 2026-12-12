@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from telethon import TelegramClient
-from telethon.tl.types import Document, Photo
+from telethon.tl.types import Document, Photo, DocumentAttributeFilename
 from telethon.errors import AuthKeyUnregisteredError
 
 from Adarsh.server.exceptions import FIleNotFound
@@ -49,6 +49,47 @@ def get_media_from_message(message):
     attrs = [a for a in dir(message) if not a.startswith('_')]
     logger.warning("get_media_from_message: NO MEDIA FOUND. Message attrs: %s", attrs)
     return None
+
+
+def _get_file_info(message):
+    """Return Pyrogram's convenience File object when the message has one."""
+    try:
+        return getattr(message, "file", None)
+    except (AttributeError, TypeError):
+        return None
+
+
+def _get_media_file_name(message, media=None):
+    file_info = _get_file_info(message)
+    name = getattr(file_info, "name", None)
+    if name:
+        return name
+
+    media = media or get_media_from_message(message)
+    for attribute in getattr(media, "attributes", ()) or ():
+        if isinstance(attribute, DocumentAttributeFilename):
+            return attribute.file_name
+    return None
+
+
+def _get_media_file_size(message, media=None):
+    file_info = _get_file_info(message)
+    size = getattr(file_info, "size", None)
+    if size:
+        return int(size)
+
+    media = media or get_media_from_message(message)
+    return int(getattr(media, "size", 0) or 0)
+
+
+def _get_media_mime_type(message, media=None):
+    file_info = _get_file_info(message)
+    mime_type = getattr(file_info, "mime_type", None)
+    if mime_type:
+        return mime_type
+
+    media = media or get_media_from_message(message)
+    return getattr(media, "mime_type", None) or ""
 
 
 def generate_unique_id(message, media=None):
@@ -101,24 +142,9 @@ async def get_file_ids(
             logger.warning("get_file_ids: NO MEDIA in message id=%s", message.id)
             raise FIleNotFound
 
-        file_info = message.file
-
-        file_size = (
-            getattr(file_info, "size", None)
-            or getattr(media, "size", 0)
-            or 0
-        )
-
-        mime_type = (
-            getattr(file_info, "mime_type", None)
-            or getattr(media, "mime_type", None)
-            or ""
-        )
-
-        file_name = (
-            getattr(file_info, "name", None)
-            or ""
-        )
+        file_size = _get_media_file_size(message, media)
+        mime_type = _get_media_mime_type(message, media)
+        file_name = _get_media_file_name(message, media) or ""
 
         unique_id = generate_unique_id(
             message,
@@ -166,16 +192,11 @@ def get_name(media_msg) -> str:
     if not get_media_from_message(media_msg):
         return "Unknown"
 
-    return (
-        getattr(media_msg.file, "name", None)
-        or "Unknown"
-    )
+    return _get_media_file_name(media_msg) or "Unknown"
 
 
 def get_media_file_size(message) -> int:
     if not get_media_from_message(message):
         return 0
 
-    return int(
-        getattr(message.file, "size", 0) or 0
-    )
+    return _get_media_file_size(message)
