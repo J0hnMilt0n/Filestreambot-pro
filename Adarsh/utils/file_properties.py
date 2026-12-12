@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from telethon import TelegramClient
+from telethon import TelegramClient, utils
 from telethon.tl.types import Document, Photo, DocumentAttributeFilename
 from telethon.errors import AuthKeyUnregisteredError
 
@@ -98,11 +98,26 @@ def generate_unique_id(message, media=None):
     if not media:
         return ""
 
+    # Telethon's raw Message exposes peer_id, not Pyrogram's chat_id.
+    # Keep compatibility with either message shape.
+    chat_id = getattr(message, "chat_id", None)
+    if chat_id is None:
+        peer = getattr(message, "peer_id", None) or getattr(message, "to_id", None)
+        if peer is not None:
+            try:
+                chat_id = utils.get_peer_id(peer)
+            except (TypeError, ValueError):
+                chat_id = str(peer)
+    if chat_id is None:
+        chat_id = getattr(message, "sender_id", None) or "unknown-chat"
+
+    message_id = getattr(message, "id", None) or "unknown-message"
+    media_id = getattr(media, "id", None) or "unknown-media"
     identity = (
-        f"{message.chat_id}:"
-        f"{message.id}:"
+        f"{chat_id}:"
+        f"{message_id}:"
         f"{type(media).__name__}:"
-        f"{media.id}"
+        f"{media_id}"
     )
 
     return hashlib.sha256(
